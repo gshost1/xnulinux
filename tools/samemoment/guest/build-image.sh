@@ -64,17 +64,20 @@ root_uuid=5f7f40a5-94f4-4f5d-8f5c-394f4a4f0001
 root_hash_seed=5f7f40a5-94f4-4f5d-8f5c-394f4a4f0002
 scratch_uuid=5f7f40a5-94f4-4f5d-8f5c-394f4a4f0003
 scratch_hash_seed=5f7f40a5-94f4-4f5d-8f5c-394f4a4f0004
-export E2FSPROGS_FAKE_TIME=0
-export SOURCE_DATE_EPOCH=0
+# e2fsprogs 1.47.0 treats zero as the live clock.
+export E2FSPROGS_FAKE_TIME=1
+export SOURCE_DATE_EPOCH=1
 
 mkfs.ext4 -q -F -L root -U "$root_uuid" -E "root_owner=0:0,hash_seed=$root_hash_seed" \
-	-d "$root" "$stage_dir/rootfs.ext4" 32M
+	-d "$root" "$stage_dir/rootfs.ext4" 32M >&2
 
 while IFS= read -r path; do
 	rel=${path#"$root"/}
 	[ "$path" = "$root" ] && rel=
 	printf 'set_inode_field /%s uid 0\n' "$rel"
 	printf 'set_inode_field /%s gid 0\n' "$rel"
+	# mkfs -d can copy host ctime, which touch cannot set.
+	printf 'set_inode_field /%s ctime @1\n' "$rel"
 done < <(find "$root" -mindepth 1 -printf '%p\n' | sort) >"$stage_dir/debugfs.cmd"
 printf '%s\n' 'set_inode_field / uid 0' 'set_inode_field / gid 0' >>"$stage_dir/debugfs.cmd"
 if ! debugfs -w -f "$stage_dir/debugfs.cmd" "$stage_dir/rootfs.ext4" >"$stage_dir/debugfs.out" 2>&1; then
@@ -97,7 +100,7 @@ for binary in /sbin/init /sbin/samemoment-guestd; do
 done
 
 mkfs.ext4 -q -F -L scratch -U "$scratch_uuid" -E "root_owner=0:0,hash_seed=$scratch_hash_seed" \
-	"$stage_dir/scratch.ext4" 64M
+	"$stage_dir/scratch.ext4" 64M >&2
 
 arch=$(cc -dumpmachine | cut -d- -f1)
 rootfs_sha256=$(sha256sum "$stage_dir/rootfs.ext4" | awk '{print $1}')

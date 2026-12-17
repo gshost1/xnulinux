@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 # tools/cloud/guest/xnu-identity on a stand-in scutil (each call a line in $T/calls) and a file for the random device,
 # through its non-root test hook: the three names set in order and the first 64 bytes of stdin written, names and
 # inputs refused before anything changes, a failing step named, the root check, the bytes never shown, what the source
@@ -34,15 +35,19 @@ xi() {	# xi INPUT ARGS...: run it through the test hook with INPUT on stdin; $T/
   rm -f "$TD/random" "$T/scutil-fail-at"; : > "$T/calls"
   XNU_IDENTITY_TEST_DIR=$TD "$BASH" "$XI" "$@" < "$in" > "$T/out" 2> "$T/err"; s=$?
 }
+# shellcheck disable=SC2317 # ShellCheck 0.9 misses indirect calls through check.
 sets_are() {	# sets_are NAME: exactly the three --set calls, in order, with NAME
   [ "$(cat "$T/calls")" = "$(printf 'scutil --set ComputerName %s\nscutil --set LocalHostName %s\nscutil --set HostName %s' "$1" "$1" "$1")" ]
 }
+# shellcheck disable=SC2317 # ShellCheck 0.9 misses indirect calls through check.
 untouched() { [ ! -s "$T/calls" ] && [ ! -e "$TD/random" ]; }
+# shellcheck disable=SC2317 # ShellCheck 0.9 misses indirect calls through check.
 hidden() {	# the bytes of $T/p64 are in neither $T/out nor $T/err: as they are, as hex, as od's hex pairs, as \xHH
   ! grep -qF -e "${PRINTABLE:0:16}" -e "${PRINTABLE:40:16}" -e "${HEX:0:16}" -e "${HEX:64:16}" -e "$PAIRS" -e "$ESC" \
     "$T/out" "$T/err" &&
     ! cat "$T/out" "$T/err" | tr -d ' \t\n' | grep -qF -e "${HEX:0:16}" -e "${HEX:64:16}"	# (BSD od pads its pairs with two spaces)
 }
+# shellcheck disable=SC2317 # ShellCheck 0.9 misses indirect calls through check.
 refused() {	# refused INPUT ARGS...: rc 2, no scutil call, nothing written
   xi "$@"
   if [ "$s" = 2 ] && untouched; then return 0; fi

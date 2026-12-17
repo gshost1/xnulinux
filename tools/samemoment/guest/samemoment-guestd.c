@@ -2487,7 +2487,7 @@ int main(int argc, char **argv)
 		if (command == CMD_SIMPLE || command == CMD_ARM || command == CMD_RAND)
 			return transact(dir, request);
 		if (command == CMD_FILES_WRITE) {
-			uint64_t written, total;
+			uint64_t written = 0, total = 0;
 
 			if (!root)
 				return print_local_error("missing --root");
