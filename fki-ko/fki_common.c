@@ -10,6 +10,7 @@
  */
 #include "fki.h"
 #include "fki_internal.h"
+#include <linux/cpu.h>
 #include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
