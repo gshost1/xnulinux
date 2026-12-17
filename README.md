@@ -2,12 +2,15 @@
 <!-- Modified by gshost1 for the xnulinux simulator fork on 2026-12-16. -->
 # xnulinux · Headless iOS Simulator and macOS CI on ARM Linux
 
-This research fork of [AFK-surf/xnulinux](https://github.com/AFK-surf/xnulinux) explores how much setup work
-a group of iOS tests can share. Boot macOS, start a simulator, get the app ready, then save the running machine.
-Each test can start from that same screen and make its own changes.
+**One 96-CPU ARM server restored 32 macOS VMs in about 3.8 seconds**, each from the same snapshot
+with an iOS simulator already running. Across six runs, the median was **3.77 seconds** (3.73–3.84 s).
+We timed from the first launch until the last VM answered a shell command. That includes a planned
+three-second pause between batches of 20 and 12. Cold boot and snapshot preparation happened beforehand.
 
-On one 96-CPU ARM server, **32 simulator instances ran a UI task concurrently**. Across 32 trials, all
-1,024 tasks finished without a guest panic. A separate Swift experiment ran 48 builds concurrently.
+This research fork of [AFK-surf/xnulinux](https://github.com/AFK-surf/xnulinux) lets iOS tests share
+that setup. Each test starts from the same screen and makes its own changes. All 32 simulators ran
+a UI task concurrently. Across 32 trials, all 1,024 tasks finished without a guest panic.
+A separate Swift experiment ran 48 builds concurrently.
 
 **Source only.** Bring your own Xcode, runtime and system inputs. This tree includes the fork backend,
 CPU rendering changes, workload code and tests. It excludes prepared images, memory snapshots, private
