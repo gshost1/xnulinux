@@ -1,15 +1,22 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
-<!-- Modified by gshost1 for the xnulinux simulator fork on 2026-12-16. -->
+<!-- Modified by gshost1 for the xnulinux simulator fork on 2026-12-17. -->
 # xnulinux · Headless iOS Simulator and macOS CI on ARM Linux
 
-**One 96-CPU ARM server restored 32 macOS VMs in about 3.8 seconds**, each from the same snapshot
-with an iOS simulator already running. Across six runs, the median was **3.77 seconds** (3.73–3.84 s).
-We timed from the first launch until the last VM answered a shell command. That includes a planned
-three-second pause between batches of 20 and 12. Cold boot and snapshot preparation happened beforehand.
+**One 96-core ARM Linux server restored 128 macOS VMs in 19.98 seconds.** Each VM started
+from the same snapshot with an iOS Simulator already booted. All 128 stayed up together.
+In four groups of 32, each simulator opened TrailBlaze, tapped Maps and returned a screenshot
+showing the Maps tab selected.
+
+[![Replay showing all 128 TrailBlaze simulators on Maps, with one screen enlarged](docs/images/wall-128-maps.png)](docs/images/wall-128-maps-4x.mp4)
+
+[Watch the 43-second replay (4× speed, MP4)](docs/images/wall-128-maps-4x.mp4) · [Measurements and limits](#measurements-and-limits)
+
+The replay starts after restore. WebDriverAgent drove the app and `simctl` captured the Home
+and Maps screens. The grid replays each simulator’s screenshots and tap using recorded timestamps,
+holding the last frame between captures.
 
 This research fork of [AFK-surf/xnulinux](https://github.com/AFK-surf/xnulinux) lets iOS tests share
-that setup. Each test starts from the same screen and makes its own changes. All 32 simulators ran
-a UI task concurrently. Across 32 trials, all 1,024 tasks finished without a guest panic.
+a prepared environment. Each test starts from the same screen and makes its own changes.
 A separate Swift experiment ran 48 builds concurrently.
 
 **Source only.** Bring your own Xcode, runtime and system inputs. This tree includes the fork backend,
@@ -91,6 +98,41 @@ real forked simulator guests still needs end-to-end validation. The runner requi
 parent image, Firecracker executable and spawn helper. A regular macOS disk alone is insufficient.
 
 ## Measurements and limits
+
+### Simulator demo
+
+| Simulators on one host | Restore time | Maps screenshots verified |
+| ---: | ---: | ---: |
+| 32 | 3.8 s | 32/32 |
+| 64 | 10.27 s | 64/64 |
+| 128 | 19.98 s | 128/128 |
+| 256 (stress test) | 39.72 s | 228/256 |
+
+The 32-guest restore and Maps checks were separate runs. We timed from the first launch
+until the last guest answered a shell command at 32, or finished reseeding its random
+number generator at 64, 128 and 256. The 128-guest time includes six planned three-second
+pauses between batches of up to 20 VMs. All timings exclude cold boot, snapshot
+preparation and the app test.
+
+When all 128 ran the app test together, 72 returned a screenshot within 15 seconds of
+the Maps tap. For the replay we staggered the work in four groups of 32. All 128 met
+the same deadline, with the slowest screenshot arriving after 9.35 seconds.
+
+### Stress test at 256
+
+All 256 guests restored with four vCPUs each. During the app test, with at most 24 tasks
+running at once, 28 guests panicked on ticket spinlock timeouts. The other 228 showed Maps.
+The panic logs alone do not establish the cause of the timeouts.
+
+With two vCPUs per guest, neither of two runs had a panic. All 256 tap commands succeeded
+in both runs, but only 72 screenshots showed Maps with a four-second wait before capture
+and 78 with an eight-second wait. A successful tap response alone cannot confirm the UI changed.
+
+### Repeated tests at 32
+
+Across six runs, median restore time was **3.77 seconds** (3.73–3.84 s), including a
+three-second pause between batches of 20 and 12. Across 32 trials of 32 concurrent
+UI tasks, all 1,024 finished without a guest panic.
 
 The UI workload opened TrailBlaze, read its accessibility tree, tapped Maps and captured a screenshot.
 A lock timeout during concurrent restores led us to use 4 KiB snapshot backing and resume at most
