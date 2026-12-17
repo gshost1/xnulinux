@@ -12,3 +12,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: The tools' tests
         run: python3 -m unittest discover -s tests/tools -v
+      - name: The same-moment driver's tests
+        run: python3 -m unittest discover -s tests/fork -v
+      - name: Simulator pair planning and reuse
+        run: python3 -m unittest discover -s tools/simulator
+      - name: UI task and Swift measurements
+        run: python3 -m unittest discover -s tools/bench

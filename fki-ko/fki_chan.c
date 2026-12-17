@@ -53,16 +53,29 @@ struct chan_ring {
 #define ST_HUP(end)	((end) << 2)
 #define ST_PEER(end)	((end) ^ (ST_DEV | ST_FOREIGN))
 
+struct chan;
+struct chan_node {			/* a device of the channel's */
+	struct miscdevice dev;
+	struct chan *c;
+	char name[24];
+};
+
 struct chan {
 	struct chan_ring in, out;	/* to the foreign kernel, from it */
 	raw_spinlock_t lock;
 	unsigned int state;		/* ST_*: written under lock, with a release */
 	wait_queue_head_t wait;		/* the device's readers, writers and pollers */
 	struct mutex rd, wr;
-	struct miscdevice dev;
-	char name[24];
+	unsigned int slot, n;		/* the guest slot's channel n */
+	struct chan_node node[2];	/* /dev/xnu-g<slot>-chan<n>; slot 0's also /dev/xnu-chan<n> (node[0]) */
 };
-static struct chan chans[FKI_CHANNELS];
+/* slot s's channel n is chans[s * FKI_CHANNELS + n]: slot 0's are chans[0 .. FKI_CHANNELS - 1], as before slots */
+static struct chan chans[FKI_SLOTS * FKI_CHANNELS];
+
+static struct chan *chan_of(unsigned int slot, unsigned int n)
+{
+	return slot < fki_slots && n < FKI_CHANNELS ? &chans[slot * FKI_CHANNELS + n] : NULL;
+}
 
 /*
  * The bytes to read and the room to write. Exact for the ring's consumer and its producer. Anybody else (a poll beside
@@ -150,7 +163,7 @@ static int chan_publish(struct chan *c, struct chan_ring *r, unsigned int end, u
 static void chan_event(struct chan *c)
 {
 	if (smp_load_acquire(&c->state) & ST_FOREIGN)
-		fki_event_raise(FKI_EVENT_CHAN(c - chans));
+		fki_event_raise_s(c->slot, FKI_EVENT_CHAN(c->n));
 }
 
 static bool chan_dev_readable(struct chan *c)
@@ -277,7 +290,8 @@ static __poll_t chan_dev_poll(struct file *f, poll_table *pt)
 
 static int chan_dev_open(struct inode *i, struct file *f)
 {
-	struct chan *c = container_of(f->private_data, struct chan, dev);	/* misc_open() left the miscdevice there */
+	/* misc_open() left the miscdevice there: either of the channel's devices */
+	struct chan *c = container_of(f->private_data, struct chan_node, dev)->c;
 	int err = chan_end_open(c, ST_DEV, &c->out);
 
 	if (err)
@@ -329,37 +343,51 @@ static void chan_wake(struct chan *c)
 		chan_wake_body(c);
 }
 
-int fki_chan_open(unsigned int chan)
+int fki_chan_open_s(unsigned int slot, unsigned int chan)
 {
-	struct chan *c = &chans[chan < FKI_CHANNELS ? chan : 0];
+	struct chan *c = chan_of(slot, chan);
 	int err;
 
-	if (chan >= FKI_CHANNELS)
+	if (!c)
 		return -ENODEV;
 	err = chan_end_open(c, ST_FOREIGN, &c->in);
 	if (!err)
 		chan_wake(c);
 	return err;
 }
+EXPORT_SYMBOL(fki_chan_open_s);
+
+int fki_chan_open(unsigned int chan)
+{
+	return fki_chan_open_s(0, chan);
+}
 EXPORT_SYMBOL(fki_chan_open);
+
+void fki_chan_close_s(unsigned int slot, unsigned int chan)
+{
+	struct chan *c = chan_of(slot, chan);
+
+	if (!c)
+		return;
+	chan_end_close(c, ST_FOREIGN);
+	chan_wake(c);
+}
+EXPORT_SYMBOL(fki_chan_close_s);
 
 void fki_chan_close(unsigned int chan)
 {
-	if (chan >= FKI_CHANNELS)
-		return;
-	chan_end_close(&chans[chan], ST_FOREIGN);
-	chan_wake(&chans[chan]);
+	fki_chan_close_s(0, chan);
 }
 EXPORT_SYMBOL(fki_chan_close);
 
 /* A close and an open under one hold of the lock: the device never finds the foreign end closed between them */
-int fki_chan_reopen(unsigned int chan)
+int fki_chan_reopen_s(unsigned int slot, unsigned int chan)
 {
-	struct chan *c = &chans[chan < FKI_CHANNELS ? chan : 0];
+	struct chan *c = chan_of(slot, chan);
 	unsigned long flags;
 	int err = -EBADF;
 
-	if (chan >= FKI_CHANNELS)
+	if (!c)
 		return -ENODEV;
 	raw_spin_lock_irqsave(&c->lock, flags);
 	if (c->state & ST_FOREIGN) {
@@ -372,16 +400,24 @@ int fki_chan_reopen(unsigned int chan)
 		chan_wake(c);
 	return err;
 }
+EXPORT_SYMBOL(fki_chan_reopen_s);
+
+int fki_chan_reopen(unsigned int chan)
+{
+	return fki_chan_reopen_s(0, chan);
+}
 EXPORT_SYMBOL(fki_chan_reopen);
 
-long fki_chan_read(unsigned int chan, void *buf, unsigned long len)
+long fki_chan_read_s(unsigned int slot, unsigned int chan, void *buf, unsigned long len)
 {
-	struct chan *c = &chans[chan < FKI_CHANNELS ? chan : 0];
-	struct chan_ring *r = &c->in;
-	u32 tail = r->tail, k, o, first;
+	struct chan *c = chan_of(slot, chan);
+	struct chan_ring *r;
+	u32 tail, k, o, first;
 
-	if (chan >= FKI_CHANNELS)
+	if (!c)
 		return -ENODEV;
+	r = &c->in;
+	tail = r->tail;
 	if (!(smp_load_acquire(&c->state) & ST_FOREIGN))
 		return -EBADF;
 	k = min_t(unsigned long, len, ring_bytes(r));
@@ -397,18 +433,27 @@ long fki_chan_read(unsigned int chan, void *buf, unsigned long len)
 		chan_wake(c);
 	return k;
 }
+EXPORT_SYMBOL(fki_chan_read_s);
+
+long fki_chan_read(unsigned int chan, void *buf, unsigned long len)
+{
+	return fki_chan_read_s(0, chan, buf, len);
+}
 EXPORT_SYMBOL(fki_chan_read);
 
-long fki_chan_write(unsigned int chan, const void *buf, unsigned long len)
+long fki_chan_write_s(unsigned int slot, unsigned int chan, const void *buf, unsigned long len)
 {
-	struct chan *c = &chans[chan < FKI_CHANNELS ? chan : 0];
-	struct chan_ring *r = &c->out;
-	unsigned int state = smp_load_acquire(&c->state);
-	u32 head = r->head, k, o, first;
+	struct chan *c = chan_of(slot, chan);
+	struct chan_ring *r;
+	unsigned int state;
+	u32 head, k, o, first;
 	int err;
 
-	if (chan >= FKI_CHANNELS)
+	if (!c)
 		return -ENODEV;
+	r = &c->out;
+	state = smp_load_acquire(&c->state);
+	head = r->head;
 	if (!(state & ST_FOREIGN))
 		return -EBADF;
 	err = chan_tx(state, ST_FOREIGN);
@@ -429,22 +474,35 @@ long fki_chan_write(unsigned int chan, const void *buf, unsigned long len)
 		chan_wake(c);
 	return k;
 }
+EXPORT_SYMBOL(fki_chan_write_s);
+
+long fki_chan_write(unsigned int chan, const void *buf, unsigned long len)
+{
+	return fki_chan_write_s(0, chan, buf, len);
+}
 EXPORT_SYMBOL(fki_chan_write);
 
-unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long *out)
+unsigned int fki_chan_state_s(unsigned int slot, unsigned int chan, unsigned long *in, unsigned long *out)
 {
+	struct chan *c = chan_of(slot, chan);
 	unsigned int state;
 
 	*in = *out = 0;
-	if (chan >= FKI_CHANNELS)
+	if (!c)
 		return 0;
-	state = smp_load_acquire(&chans[chan].state);	/* before the rings: with FKI_CHAN_HUP, *in is all there will be to read */
+	state = smp_load_acquire(&c->state);	/* before the rings: with FKI_CHAN_HUP, *in is all there will be to read */
 	if (!(state & ST_FOREIGN))
 		return 0;
-	*in = ring_bytes(&chans[chan].in);
+	*in = ring_bytes(&c->in);
 	if (chan_tx(state, ST_FOREIGN) > 0)
-		*out = ring_room(&chans[chan].out);
+		*out = ring_room(&c->out);
 	return (state & ST_DEV ? FKI_CHAN_OPEN : 0) | (state & ST_FOREIGN_HUP ? FKI_CHAN_HUP : 0);
+}
+EXPORT_SYMBOL(fki_chan_state_s);
+
+unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long *out)
+{
+	return fki_chan_state_s(0, chan, in, out);
 }
 EXPORT_SYMBOL(fki_chan_state);
 
@@ -453,41 +511,68 @@ EXPORT_SYMBOL(fki_chan_state);
 void fki_chan_exit(void)
 {
 	struct chan *c;
+	unsigned int i;
 
-	for (c = chans; c < chans + FKI_CHANNELS; c++) {
-		if (c->dev.this_device)
-			misc_deregister(&c->dev);
-		c->dev.this_device = NULL;
+	for (c = chans; c < chans + FKI_SLOTS * FKI_CHANNELS; c++) {
+		for (i = 0; i < 2; i++) {
+			if (c->node[i].dev.this_device)
+				misc_deregister(&c->node[i].dev);
+			c->node[i].dev.this_device = NULL;
+		}
 		vfree(c->in.buf);
 		vfree(c->out.buf);
 		c->in.buf = c->out.buf = NULL;
 	}
 }
 
-int fki_chan_init(void)
+/* The channel's device i, named in c->node[i].name */
+static int chan_node_register(struct chan *c, unsigned int i)
 {
-	struct chan *c;
+	struct chan_node *nd = &c->node[i];
 	int err;
 
-	for (c = chans; c < chans + FKI_CHANNELS; c++) {
-		raw_spin_lock_init(&c->lock);
-		init_waitqueue_head(&c->wait);
-		mutex_init(&c->rd);
-		mutex_init(&c->wr);
-		c->in.buf = vzalloc(CHAN_RING);
-		c->out.buf = vzalloc(CHAN_RING);
-		err = -ENOMEM;
-		if (!c->in.buf || !c->out.buf)
-			goto fail;
-		snprintf(c->name, sizeof(c->name), "xnu-chan%d", (int)(c - chans));
-		c->dev.minor = MISC_DYNAMIC_MINOR;
-		c->dev.name = c->name;
-		c->dev.fops = &chan_fops;
-		c->dev.mode = 0600;
-		err = misc_register(&c->dev);
-		if (err) {
-			c->dev.this_device = NULL;
-			goto fail;
+	nd->c = c;
+	nd->dev.minor = MISC_DYNAMIC_MINOR;
+	nd->dev.name = nd->name;
+	nd->dev.fops = &chan_fops;
+	nd->dev.mode = 0600;
+	err = misc_register(&nd->dev);
+	if (err)
+		nd->dev.this_device = NULL;
+	return err;
+}
+
+int fki_chan_init(void)
+{
+	unsigned int slot, n;
+	int err;
+
+	for (slot = 0; slot < fki_slots; slot++) {
+		for (n = 0; n < FKI_CHANNELS; n++) {
+			struct chan *c = chan_of(slot, n);
+
+			raw_spin_lock_init(&c->lock);
+			init_waitqueue_head(&c->wait);
+			mutex_init(&c->rd);
+			mutex_init(&c->wr);
+			c->slot = slot;
+			c->n = n;
+			c->in.buf = vzalloc(CHAN_RING);
+			c->out.buf = vzalloc(CHAN_RING);
+			err = -ENOMEM;
+			if (!c->in.buf || !c->out.buf)
+				goto fail;
+			if (slot) {
+				snprintf(c->node[0].name, sizeof(c->node[0].name), "xnu-g%u-chan%u", slot, n);
+			} else {
+				snprintf(c->node[0].name, sizeof(c->node[0].name), "xnu-chan%u", n);
+				snprintf(c->node[1].name, sizeof(c->node[1].name), "xnu-g0-chan%u", n);
+			}
+			err = chan_node_register(c, 0);
+			if (!err && !slot)
+				err = chan_node_register(c, 1);
+			if (err)
+				goto fail;
 		}
 	}
 	return 0;

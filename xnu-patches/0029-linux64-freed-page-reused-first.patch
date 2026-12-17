@@ -1,0 +1,41 @@
+From: xnulinux
+Subject: [PATCH] linux64: boot-arg vm_free_lifo: a freed page is handed out again first
+
+XNU enters a freed page at the tail of its color's free queue and grabs from the head, so with GiBs free every new
+allocation takes a page nothing has written for a long time, often one never written since boot. A forked guest shares
+its parent's memory until it writes, and each of those pages costs the child a private copy: 16 rounds of "map 256 MiB,
+touch, unmap" changed about 4 GiB of different pages. With vm_free_lifo=1 a freed page of the regular class enters at the
+head instead, so the next grab of its color reuses it. The same queues, colors, grab side and zero-fill on grab; lopage
+and secluded pages (already head entry) and pmap_startup's single-threaded release (before STARTUP_SUB_KMEM) keep their
+order. Off by default: without the boot-arg the queue order is today's. A TUNABLE, read-only after lockdown; the guest
+shows its mode in kern.bootargs.
+---
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -164,6 +164,14 @@ TUNABLE(bool, vm_check_refs_on_alloc, "vm_check_refs_on_alloc", false);
+ 
+ #endif /* MACH_ASSERT */
+ 
++/*
++ * LINUX64 (xnulinux): with the boot-arg vm_free_lifo=1 a freed regular page enters its color's free queue at the head,
++ * so the next grab of that color reuses it, instead of at the tail behind every older free page. A forked guest shares
++ * its parent's memory until it writes: with tail entry every new allocation lands on a page the guest has not written
++ * for a long time, and each costs the child a private copy. Off by default; pmap_startup's release order is kept.
++ */
++static TUNABLE(bool, vm_page_free_lifo, "vm_free_lifo", false);
++
+ extern boolean_t vm_pageout_running;
+ extern thread_t  vm_pageout_scan_thread;
+ extern bool vps_dynamic_priority_enabled;
+@@ -1010,7 +1018,9 @@ vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
+ 		mem->vmp_on_specialq = VM_PAGE_SPECIAL_Q_EMPTY;
+ 		mem->vmp_lopage      = false;
+ 		mem->vmp_canonical   = true;
+-		enter_first          = false;
++		enter_first          = vm_page_free_lifo &&
++		    class == VM_MEMORY_CLASS_REGULAR &&
++		    startup_phase >= STARTUP_SUB_KMEM;
+ 		break;
+ 	}
+ 

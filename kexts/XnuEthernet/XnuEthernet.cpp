@@ -19,13 +19,16 @@
 #include <kern/thread.h>
 #include <net/ethernet.h>
 
-// bsd/kern/linux64_host.c (the xnulinux kernel patch): one frame to the host, the next frame from it (bytes, 0 when none waits).
+// bsd/kern/linux64_host.c (the xnulinux kernel patch): one frame to the host, the next frame from it (bytes, 0 when none waits,
+// a negative errno for a frame the host dropped).
 extern "C" long linux64_net_send(const void *frame, unsigned long length);
 extern "C" long linux64_net_recv(void *buffer, unsigned long size);
 
 namespace {
 constexpr unsigned frameBytes = 1514;       // a full ethernet frame without the FCS
 constexpr unsigned fastPollMs = 1, idlePollMs = 10, fastPollTicks = 1000;   // 1 ms polls for a second after any traffic
+constexpr unsigned rxBatch = 256;           // frames taken in one pass
+constexpr unsigned maxBursts = 8;           // full passes back to back before the thread sleeps anyway
 constexpr UInt64 linkSpeed = 1000 * 1000000ULL;
 }
 
@@ -40,7 +43,7 @@ class XnuEthernet : public IOEthernetController {
     volatile bool fEnabled = false, fActive = false;
     UInt64 fRxPackets = 0, fTxPackets = 0, fRxDrops = 0, fTxDrops = 0;
 
-    void pollReceive();
+    bool pollReceive();
     static void pollThread(void *self, wait_result_t);
 
 public:
@@ -161,12 +164,16 @@ UInt32 XnuEthernet::outputPacket(mbuf_t packet, void *param)
 
 // Takes every frame the host has queued and hands it to the interface. One thread only, so the interface's inputPacket calls are
 // serialized as the family requires. The host's xnu0 delivers only what Linux routes to this guest: no filter here.
-void XnuEthernet::pollReceive()
+bool XnuEthernet::pollReceive()
 {
-    for (unsigned n = 0; n < 256; n++) {
+    for (unsigned n = 0; n < rxBatch; n++) {
         long length = linux64_net_recv(fRx, sizeof(fRx));
-        if (length < ETHER_HDR_LEN)
-            return;
+        if (length == 0)
+            return false;
+        if (length < ETHER_HDR_LEN) {   // a runt, or a frame the host dropped (too large): counted, and the queue drained on
+            ++fRxDrops;
+            continue;
+        }
         mbuf_t packet = nullptr;
         int copied = -1;
         if (fEnabled && fInterface && length <= frameBytes && (packet = allocatePacket(static_cast<UInt32>(length))) &&
@@ -181,14 +188,23 @@ void XnuEthernet::pollReceive()
         }
         fActive = true;
     }
+    return true;        // a full pass: more may wait
 }
 
-// 1 ms polls for a second after traffic, 10 ms otherwise (as DroidVMEthernet).
+// 1 ms polls for a second after traffic, 10 ms otherwise (as DroidVMEthernet). After a full pass the queue is drained again at
+// once instead of a millisecond later (a download arrives faster than 256 frames a millisecond), at most maxBursts passes in a
+// row: a receive does not let Linux take its interrupts (fki_net_recv runs with them masked), so an endless flood would
+// otherwise hold this CPU, and the Linux CPU under it, for as long as it lasts.
 void XnuEthernet::pollThread(void *self, wait_result_t)
 {
     XnuEthernet *ethernet = static_cast<XnuEthernet *>(self);
-    for (unsigned quiet = fastPollTicks;;) {
-        ethernet->pollReceive();
+    for (unsigned quiet = fastPollTicks, bursts = 0;;) {
+        if (ethernet->pollReceive() && ++bursts < maxBursts) {
+            ethernet->fActive = false;
+            quiet = 0;
+            continue;
+        }
+        bursts = 0;
         if (ethernet->fActive) {
             ethernet->fActive = false;
             quiet = 0;

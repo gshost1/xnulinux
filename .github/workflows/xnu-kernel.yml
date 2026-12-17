@@ -35,6 +35,8 @@ jobs:
       - name: The machine
         run: |
           uname -srm; nproc; free -g | sed -n 2p; df -h / "$HOME" | sed -n '2,3p'
+      - name: The host's packages (host-packages.txt; llvm 21 from apt.llvm.org where the archive has none)
+        run: sudo bash tools/cloud/host/host-llvm-repo.sh && sudo bash tools/cloud/host/host-packages.sh
       - name: scripts/vm-xnu-build.sh
         run: |
           sudo mkdir -p /lib/firmware/xnu   # where the rebuild installs the kernel; a new machine has none

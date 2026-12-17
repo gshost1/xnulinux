@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# fc-net.test.rules: every rule fc-net-up.sh loads, one per line, checked by fc-net.test.sh (a) against the text as
+# loaded (child 7 on uplink ens4). Removing a rule, or changing one, fails its line. Format: which|table|chain|line
+host|table inet xnu_fcnet|input|type filter hook input priority filter - 10; policy accept;
+host|table inet xnu_fcnet|input|iifname "xnuc*" counter drop comment "child to host: nothing"
+host|table inet xnu_fcnet|output|type filter hook output priority filter - 10; policy accept;
+host|table inet xnu_fcnet|output|oifname "xnuc*" ct state related icmp type destination-unreachable icmp code frag-needed counter accept comment "host to child: path MTU only"
+host|table inet xnu_fcnet|output|oifname "xnuc*" counter drop comment "host to child: nothing else"
+host|table inet xnu_fcnet|forward|type filter hook forward priority filter - 10; policy accept;
+host|table inet xnu_fcnet|forward|iifname "xnuc*" oifname "xnuc*" counter drop comment "child to child"
+host|table inet xnu_fcnet|forward|iifname "xnuc*" ct state invalid counter drop comment "child: invalid"
+host|table inet xnu_fcnet|forward|oifname "xnuc*" ct state invalid counter drop comment "towards a child: invalid"
+host|table inet xnu_fcnet|forward|iifname @uplink oifname "xnuc*" ct state established,related counter accept comment "replies towards a child"
+host|table inet xnu_fcnet|forward|oifname "xnuc*" counter drop comment "new towards a child"
+host|table inet xnu_fcnet|forward|iifname "xnuc*" meta nfproto != ipv4 counter drop
+host|table inet xnu_fcnet|forward|iifname "xnuc*" oifname != @uplink counter drop comment "child: out of the uplink only"
+host|table inet xnu_fcnet|forward|iifname "xnuc*" iifname . ip saddr != @kids counter drop comment "child: its own outer address only"
+host|table inet xnu_fcnet|forward|iifname "xnuc*" ip daddr @hostext counter drop comment "child: host external address"
+host|table inet xnu_fcnet|forward|iifname "xnuc*" tcp flags syn tcp option maxseg size set rt mtu
+host|table inet xnu_fcnet|forward|iifname "xnuc*" counter accept
+host|table inet xnu_fcnet|postrouting|type nat hook postrouting priority srcnat; policy accept;
+host|table inet xnu_fcnet|postrouting|oifname @uplink ip saddr 198.18.0.0/16 counter masquerade
+ns|table inet xnu_child|prerouting|type filter hook prerouting priority raw; policy accept;
+ns|table inet xnu_child|prerouting|iifname "fc0" meta nfproto != ipv4 counter drop
+ns|table inet xnu_child|prerouting|iifname "fc0" ip saddr != 172.16.0.2 counter drop comment "fc0: source 172.16.0.2 only"
+ns|table inet xnu_child|input|type filter hook input priority filter; policy drop;
+ns|table inet xnu_child|input|counter drop comment "nothing for the namespace itself"
+ns|table inet xnu_child|forward|type filter hook forward priority filter; policy drop;
+ns|table inet xnu_child|forward|meta nfproto != ipv4 counter drop
+ns|table inet xnu_child|forward|ct state invalid counter drop comment "invalid"
+ns|table inet xnu_child|forward|iifname "out0" oifname "fc0" ct state established,related counter accept comment "replies back"
+ns|table inet xnu_child|forward|iifname != "fc0" counter drop comment "nothing new towards fc0"
+ns|table inet xnu_child|forward|oifname != "out0" counter drop
+ns|table inet xnu_child|forward|ip saddr != 172.16.0.2 counter drop
+ns|table inet xnu_child|forward|ip daddr { 10.128.0.9, 127.0.0.1 } counter drop comment "host addresses"
+ns|table inet xnu_child|forward|ct state new ct count over 2048 counter drop comment "connection limit"
+ns|table inet xnu_child|forward|counter accept
+ns|table inet xnu_child|output|type filter hook output priority filter; policy drop;
+ns|table inet xnu_child|output|counter drop comment "nothing from the namespace itself"
+ns|table arp xnu_child|input|type filter hook input priority filter; policy accept;
+ns|table arp xnu_child|input|iifname "fc0" arp operation { request, reply } arp saddr ip 172.16.0.2 arp daddr ip 172.16.0.1 counter accept comment "guest and its gateway only"
+ns|table arp xnu_child|input|iifname "fc0" counter drop comment "any other ARP from fc0"
+ns|table inet xnu_child|postrouting|type nat hook postrouting priority srcnat; policy accept;
+ns|table inet xnu_child|postrouting|oifname "out0" ip saddr 172.16.0.2 counter snat ip to 198.18.0.30

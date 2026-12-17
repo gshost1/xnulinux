@@ -1,6 +1,7 @@
 xnulinux is made of parts under different licenses, kept apart along the line between the Linux kernel and XNU.
 Each source file names its license in an SPDX-License-Identifier line; the full texts are in LICENSES/:
 
+  Apache-2.0          tools/bench/firecracker/ (patches for Firecracker, under its upstream license)
   GPL-2.0-only         fki-ko/, linux/, scripts/, tools/, tests/, docs/, gpu/xnu-drm/ (xnudrmd, test/), gpu/venus/
   GPL-2.0-or-later     gpu/xnu-cpu-metal/, gpu/xnu-m2v-remote/
   APSL-2.0             xnu-ko/, xnu-patches/, kexts/ (kexts/free/compat/ too)

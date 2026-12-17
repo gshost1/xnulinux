@@ -7,9 +7,12 @@
 #                        built from Apple's open sources, scripts/free-kc/lib.sh), the objects and the description
 #                        scripts/kclink links them from
 #   KIT/kc-free.bin      the collection without Apple's kexts (scripts/free-kc/build.sh), when it was built
-#   KIT/kit.json         what link.sh needs to make the same collection vm-xnu-rebuild.sh makes: the kernelcache it must
-#                        be given (sha256) and where Apple has it, the Apple kexts to keep (scripts/apple-kc/keep.txt),
-#                        the pointers to rebind (scripts/apple-kc/rebind.txt), the kexts of ours, AMFI's platform version
+#   KIT/kit.json         what link.sh needs to make the same collection vm-xnu-rebuild.sh makes when run with
+#                        AMFI_PLATFORM=<the platform version recorded here> AMFI_VERSION_RESTRICTION=off (with neither
+#                        set, vm-xnu-rebuild.sh leaves AMFI's two words as Apple's, and the collections differ there):
+#                        the kernelcache it must be given (sha256) and where Apple has it, the Apple kexts to keep
+#                        (scripts/apple-kc/keep.txt), the pointers to rebind (scripts/apple-kc/rebind.txt), the kexts of
+#                        ours, AMFI's platform version
 #   scripts/apple-kc/package.sh [KIT]          (default ~/w/apple-kc-kit)
 # KERNELCACHE_SHA256 supplies the digest when the kernelcache used for slot placement has already been removed.
 set -euo pipefail

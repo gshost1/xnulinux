@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Pins for the host's 16 KB-page Linux kernel, read by build-host-k16.sh. Sourced as shell.
+#
+# The kernel.org stable release, and the suffix k16.config gives it (CONFIG_LOCALVERSION): the kernel is VERSION-16k.
+K16_VERSION=7.0.14
+K16_LOCALVERSION=-16k
+# The release tarball: its address, size in bytes and SHA-256 (the value kernel.org signs in sha256sums.asc next to it).
+K16_URL=https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.0.14.tar.xz
+K16_SIZE=157262664
+K16_SHA256=de9999b784d2293f00d39c62d8f92a08ab8a54bc4e80ffd250a0c09cb07a0f98
+# The SHA-256 of k16.config next to this file: Ubuntu's 7.0.0-1021 config with 16 KB pages, 48-bit VA, no module
+# signing, no lockdown LSM, no debug info and LOCALVERSION -16k, cut down by localmodconfig to the modules an ARM
+# server and the host scripts here use. It is the .config of a build that booted; edit neither without the other.
+K16_CONFIG_SHA256=6d33695efe81fd4611b79c47c49000b0a8adf5ac9615866d38c4837b5efe38d6

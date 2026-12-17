@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The image build's inputs, verify locally before use. One input per line: FILE KIND GROUP SIZE SHA256 SOURCE.
+#   FILE    its name in the destination directory
+#   KIND    public: SOURCE is its https address
+#           runtime: the iOS simulator runtime; its address, size and SHA-256 are those of sim-runtime.lock, so they
+#           are pinned in one place only, and SIZE, SHA256 and SOURCE here are -
+#           bucket: SOURCE is the object's name in the original private input set
+#   GROUP   default is always fetched, macpack only with --with macpack
+#   SIZE    in bytes, and SHA256: the pins every fetched file is checked against before anything uses it
+# Only names and pins are kept here: the files themselves are fetched onto the build host and stay there.
+iOSWorld-c59287b6.tar.gz                        public   default  528203191   e714e87f917d5a7031906fa4a0f829573d218ad8e30c0f2fe7a4da0315119f64  https://codeload.github.com/ljang0/iOSWorld/tar.gz/c59287b6ec9a9d0d7269613ad873f6aa9db0f42c
+runtime.aar                                     runtime  default  -           -  -
+xcode.tar                                       bucket   default  9561077760  a98fbb09f531876c9d08dda9a11c34d984fa601132cea372506bca8043a9324b  xcode.tar
+A-wda-16.17.7-selective-visible-15cbe66.bundle  bucket   default  806099      11b7a201423524fbcf4405fca59ac8db852b7857dede0471036dd0fde7eb9ba7  A-wda-16.17.7-selective-visible-15cbe66.bundle
+A-int-a574179-b3rescue-0bbea1e.bundle           bucket   default  211448      c888a70a3f9d496ee84581c9fb28ebbf0d7a67c3079352ecb8d0b6bdf2e4be6d  A-int-a574179-b3rescue-0bbea1e.bundle
+iosworld-apps.tar.gz                            bucket   macpack  537457034   00ab0604e4be0b01ba554e5d7548eb53ebd82da87da85aecc0d79ff8155944d7  iosworld-apps.tar.gz
+applesimutils.tar.gz                            bucket   macpack  194734      06a0d5145fed16871484f19a994e1ddf8707151409e5b58681355587e6804de5  applesimutils.tar.gz

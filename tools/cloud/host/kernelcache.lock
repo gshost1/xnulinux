@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Pins for Apple's kernelcache, read by fetch-kernelcache.sh. Sourced as shell.
+#
+# The macOS release whose kernelcache the kernel collection is built from: macOS 27.2, build 26B123.
+KC_BUILD=26B123
+# Apple's public restore image for that build (the UniversalMac IPSW on Apple's update CDN) and the member of it that is
+# the kernelcache. im4p.py reads only that member, by HTTP range requests.
+KC_IPSW_URL=https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw
+KC_MEMBER=kernelcache.release.vma2
+# The size in bytes and SHA-256 of the UNPACKED kernelcache (the Mach-O im4p.py writes, not the IM4P in the IPSW), as
+# measured by running scripts/apple-kc/im4p.py on KC_IPSW_URL and KC_MEMBER on a server.
+KC_SIZE=81674240
+KC_SHA256=01332067965f721b7e6984348510b717ff346d253d7639212dcd9f6c6161afaf

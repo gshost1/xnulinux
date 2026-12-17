@@ -1,0 +1,53 @@
+From: xnulinux
+Subject: [PATCH] linux64: the system disk reads and writes XNU's memory by physical address
+
+XnuDisk moved every block through a 1 MiB bounce buffer under one lock: the host copied the file's bytes into it with
+interrupts off (fki_file_rw), and the kext copied them again into the request's memory, one request at a time for every
+CPU. linux64_disk_rw_phys names the request's own memory by physical address (an IOMemoryDescriptor's segment): the host
+reads or writes the file straight into XNU's DRAM, which it maps, with interrupts on, and requests on several CPUs run
+side by side (LINUX64_CALL_DISK_RW_PHYS, LINUX64_ABI_VERSION 9). An address the host cannot reach that way is -EINVAL,
+and the kext falls back to the bounce buffer for that piece.
+
+linux64_net_recv returns the host's negative errno (a frame larger than the buffer, dropped) instead of 0, so XnuEthernet
+counts it and keeps draining instead of taking it for an empty queue.
+---
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -14,7 +14,7 @@
+  *   XnuInput     linux64_input_read                    evdev records from the host
+  *   XnuEAN       linux64_store_rw                      the keystore file
+  *   XnuDisk      linux64_disk_size, linux64_disk_rw,   the system disk
+- *                linux64_disk_sync
++ *                linux64_disk_rw_phys, linux64_disk_sync
+  *   XnuDrm       linux64_hostcall                      messages to a Linux service (the GPU bridge, xnudrmd)
+  *   XnuChan      linux64_chan_open, linux64_chan_close, a byte channel to a process of the host's, and the host's
+  *                linux64_chan_read, linux64_chan_write, events for it (linux64_host_events_take)
+@@ -58,7 +58,7 @@ linux64_net_recv(void *buffer, unsigned long size)
+ 		return 0;
+ 	}
+ 	linux64_call(LINUX64_CALL_NET_RECV, &q);
+-	return q.result > 0 ? q.result : 0;
++	return q.result;	/* a negative errno too (a frame too large, dropped): not "nothing waits", the caller goes on */
+ }
+ 
+ /*
+@@ -118,6 +118,18 @@ linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long off
+ 	return linux64_rw(LINUX64_CALL_DISK_RW, write, buffer, length, offset);
+ }
+ 
++/*
++ * The same at a physical address of XNU's own DRAM (an IOMemoryDescriptor's segment): the host reads or writes the
++ * file straight into that memory, no bounce buffer and no copy with interrupts off. -EINVAL: not an address the host
++ * can reach that way (the caller uses linux64_disk_rw); -ENXIO: a host without the call.
++ */
++long linux64_disk_rw_phys(int write, uint64_t phys, unsigned long length, unsigned long offset);
++long
++linux64_disk_rw_phys(int write, uint64_t phys, unsigned long length, unsigned long offset)
++{
++	return linux64_rw(LINUX64_CALL_DISK_RW_PHYS, write, (void *)(uintptr_t)phys, length, offset);
++}
++
+ /* What was written to the system disk to stable storage (the host fsyncs its file): 0, or a negative errno. */
+ long linux64_disk_sync(void);
+ long

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Installed as /etc/sudoers.d/xnu-identity (root:wheel, mode 0440), with @XNU_USER@ replaced by the job user's name;
+# check it with `visudo -cf` before installing. The job user may run /usr/local/sbin/xnu-identity (the identity step of
+# a guest restored from a snapshot) as root without a password, and nothing else; the environment is not passed on.
+# Install requirements: /usr/local, /usr/local/sbin and /usr/local/sbin/xnu-identity are root:wheel and not writable by
+# group or others (whoever can write one of them is root); the job user is not in group admin (an admin is root already
+# through the stock %admin rule, and this rule would not be the boundary); the caller puts a timeout around the step (a
+# standard input that never ends would hang it).
+@XNU_USER@ ALL=(root) NOPASSWD: /usr/local/sbin/xnu-identity

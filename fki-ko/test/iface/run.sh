@@ -9,14 +9,15 @@
 # those it found), the kernel's headers, cc, ip, losetup.
 #   run.sh            every group but the last
 #   run.sh NAME...    only these: enter clock idle cpus mem fault fp file blob net netq netwake chan unload reload
-#                     cpulist cpulist-bad reserve carve carve-hole
-# carve-hole loads fki.ko with a carve-out where the machine has no memory at all. An fki.ko that does not refuse that
-# one maps it, and the machine stops at the first access: ask for it by name, where that can be afforded.
+#                     cpulist cpulist-bad reserve carve carve-over carve-wrap carve-hole
+# The carve groups load fki.ko with a carve-out it must refuse at the load; an fki.ko that loads one anyway is unloaded
+# unused (nothing asks it for memory, so nothing is mapped). carve-hole's carve-out is where the machine has no memory at
+# all: ask for it by name.
 # Exit status 0: all as fki.h says; 1: not; 2: could not run.
 set -u
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../../.." && pwd); K=${KDIR:-/lib/modules/$(uname -r)/build}
 S=sudo; [ "$(id -u)" = 0 ] && S=
-all="enter clock idle cpus mem fault fp file blob net netq netwake chan unload reload cpulist cpulist-bad reserve carve"
+all="enter clock idle cpus mem fault fp file blob net netq netwake chan unload reload cpulist cpulist-bad reserve carve carve-over carve-wrap"
 [ $# = 0 ] || all="$*"
 [ ! -d /sys/module/xnu ] || { echo "a hosted system is running: not beside it" >&2; exit 2; }
 [ -f "$P/fki-ko/fki.ko" ] && [ -f "$P/fki-ko/Module.symvers" ] || { echo "no fki-ko/fki.ko: build fki-ko first (make -C $K M=$P/fki-ko modules)" >&2; exit 2; }
@@ -57,13 +58,24 @@ load() {	# fki.ko with these parameters (as it is, when it is loaded with them a
 }
 mod() {		# the test module once: mod TEST [parameter=value...]; prints its lines
   mark "$1"
-  $S insmod "$W/ifacetest.ko" t="$@" 2>/dev/null		# (its init reports and returns an error: it never stays loaded)
+  $S insmod "$W/ifacetest.ko" t="$1" "${@:2}" 2>/dev/null		# (its init reports and returns an error: it never stays loaded)
   out=$(since | grep '^ifacetest: ')
   [ -n "$out" ] || { echo "the test module did not run (the kernel log has no line of it)" >&2; exit 2; }
   echo "$out" | sed 's/^ifacetest: /  /'
   echo "$out" | grep -q "^ifacetest: $1: ok\$" || fail
 }
 line() { if [ "$1" = 0 ]; then echo "  ok: $2"; else echo "  FAIL: $2"; fail; fi; }
+refused() {	# refused BASE MB WHY [SAYS]: fki.ko does not load with this carve-out and says WHY (an extended regex) of exactly it,
+  local base=$1 mb=$2 why=$3 says=${4:-}	# or SAYS (an extended regex of the whole line) where MB << 20 wraps and no end can be named
+  [ -n "$says" ] || says="^fki: carve-out \[$base, $(printf '%#x' $(( base + (mb << 20) )))\) ($why)"
+  $S rmmod fki 2>/dev/null; cur=none; mark refused "$base" "$mb"
+  $S insmod "$P/fki-ko/fki.ko" carve_base="$base" carve_mb="$mb" 2>/dev/null; line $(( $? == 0 )) "insmod fki.ko carve_base=$base carve_mb=$mb fails"
+  [ ! -d /sys/module/fki ]; line $? "/sys/module/fki does not exist after it"
+  $S rmmod fki 2>/dev/null
+  since | grep '^fki: ' | cut -c1-170 | sed 's/^/  /'
+  ! since | grep -q "for the foreign kernel's DRAM"; line $? "no line calls it the foreign kernel's DRAM"
+  since | grep -qE "$says"; line $? "fki.ko says why: $why"
+}
 up() { $S sysctl -qw net.ipv6.conf.xnu0.disable_ipv6=1; $S ip link set xnu0 up || { echo "xnu0 did not come up" >&2; exit 2; }; }	# (no frames of Linux's own on it)
 cma() { awk '/^CmaFree:/ { print $2 }' /proc/meminfo; }
 # (CmaFree is printed beside the checks and not judged: right after an unload it reads 6 to 10 MiB low for a while and
@@ -163,20 +175,38 @@ for t in $all; do
     mark reserve; load reserve_mb=1048576
     since | grep '^fki: .*reserved' | sed 's/^/  /'
     since | grep -q 'NOT reserved'; line $? "reserve_mb=1048576 (more than there is): fki.ko loads and says so";;
-  carve)	# a carve-out that is Linux's own memory: refused, not mapped
+  carve|carve-wrap)	# a carve-out that is Linux's own memory: refused at the load; carve-wrap: 2^44 MiB there, more bytes than an address holds
     ram=$($S awk -F'[- ]' '/System RAM/ { print $1; exit }' /proc/iomem)
     base=$(printf '%#x' $(( (0x$ram + 0x4000000) & ~0x1fffff )))
-    mark carve; load carve_base=$base carve_mb=64
-    mod carve want=-16
-    since | grep '^fki: carve-out' | cut -c1-150 | sed 's/^/  /';;
-  carve-hole)	# a carve-out that is no memory at all: refused by the firmware's map, not mapped
+    if [ $t = carve ]; then refused "$base" 64 'overlaps (IORESOURCE_SYSTEM_RAM|Linux kernel image)'
+    else refused "$base" 17592186044416 'more than an address can hold' '^fki: carve-out carve_mb=17592186044416 MiB is more than an address can hold'; fi;;
+  carve-over)	# a carve-out in memory Linux does not have that reaches into a range of System RAM above it: refused at the load
+    grep -qw 'mem=[^ ]*' /proc/cmdline || { echo "  skipped: booted without mem=: no memory above Linux's own for a carve-out to start in"; continue; }
+    ts=(); te=(); tn=(); g=
+    while IFS= read -r l; do r=${l%% *}; ts+=($((0x${r%-*}))); te+=($((0x${r#*-}))); tn+=("${l#* : }"); done < <($S awk '/^[0-9a-f]/' /proc/iomem)
+    for ((i = ${#ts[@]} - 1; i > 0; i--)); do	# the highest System RAM range with a gap of 4 MiB or more below it, down to more System RAM
+      [ "${tn[i]}" = "System RAM" ] && [ "${tn[i-1]}" = "System RAM" ] && [ $(( ts[i] - te[i-1] - 1 )) -ge $((4 << 20)) ] && { g=$i; break; }
+    done
+    [ -n "$g" ] || { echo "  skipped: no System RAM range above a gap in Linux's memory: nothing for a carve-out to reach into"; continue; }
+    base=$(( (te[g-1] + 1 + 0x1fffff) & ~0x1fffff )); next=${ts[g]}
+    mb=$(( (next - base) >> 20 )); over=$(( (te[g] + 1 - next) >> 20 )); [ $over -le 64 ] || over=64
+    [ $over -ge 1 ] || { echo "  skipped: the System RAM range at $(printf '%#x' "$next") is less than 1 MiB"; continue; }
+    why='overlaps IORESOURCE_SYSTEM_RAM'	# (the kernel image is checked first: a carve-out that reaches it is refused for that)
+    read -r ks ke < <($S awk '/ : Kernel code$/ { split($1, r, "-"); s = r[1] } / : Kernel data$/ { split($1, r, "-"); e = r[2] } END { print s, e }' /proc/iomem)
+    [ -z "$ke" ] || [ $((0x$ks)) -ge $(( base + ((mb + over) << 20) )) ] || [ $((0x$ke)) -lt $base ] || why='overlaps Linux kernel image'
+    b=$(printf '%#x' $base)
+    echo "  System RAM [$(printf '%#x' "$next"), $(printf '%#x' $(( te[g] + 1 )))) above a carve-out at $b; Linux's memory ends below it"
+    refused "$b" $(( mb + over )) "$why"
+    $S rmmod fki 2>/dev/null; cur=none; mark carve-over
+    $S insmod "$P/fki-ko/fki.ko" carve_base="$b" carve_mb=$mb; line $? "fki.ko loads with carve_base=$b carve_mb=$mb (up to that System RAM, not into it)"
+    since | grep -q "^fki: $mb MiB at $b for the foreign kernel's DRAM"; line $? "and says it is the foreign kernel's DRAM"
+    $S rmmod fki 2>/dev/null;;
+  carve-hole)	# a carve-out that is no memory at all: refused by the firmware's map at the load
     [ -d /sys/firmware/efi ] || { echo "  skipped: this kernel has no firmware memory map to ask (not an EFI boot)"; continue; }
     ! grep -qw 'mem=[^ ]*' /proc/cmdline || { echo "  skipped: this kernel was booted with mem=: memory may lie above what Linux uses"; continue; }
     top=$($S awk -F'[- ]' '/System RAM/ { e = $2 } END { print e }' /proc/iomem)
     base=$(printf '%#x' $(( ((0x$top >> 30) + 5) << 30 )))		# 4 to 5 GiB past the end of the machine's memory
-    mark carve-hole; load carve_base=$base carve_mb=64
-    mod carve want=-22
-    since | grep '^fki: carve-out' | cut -c1-170 | sed 's/^/  /';;
+    refused "$base" 64 'is not all RAM';;
   *) echo "no such group: $t" >&2; status=2;;
   esac
 done

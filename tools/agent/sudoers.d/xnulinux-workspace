@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Installed as /etc/sudoers.d/xnulinux-workspace (root's, mode 0440). The hosted system's user (uid 501, the one
+# xnu-agentd runs as) may run the workspace's helper as root without a password, with no argument (""), and nothing
+# else: where the workspace comes from is root's to say (/etc/xnulinux/workspace.conf), not the caller's.
+#501 ALL = (root) NOPASSWD: /usr/local/libexec/xnu-mount-workspace ""

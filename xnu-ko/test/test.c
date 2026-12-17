@@ -18,10 +18,12 @@
  * What the module hands XNU (the boot arguments, the device tree, the memory after the image) is read back with
  * reader.c, which is written from XNU's readers and includes nothing of the module: boot_data() below.
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "reader.h"
 
@@ -29,34 +31,87 @@
 #define asm
 #define volatile(...)		/* of `__asm__ volatile(...)`: the qualifier is never followed by a parenthesis */
 #define target(...) unused	/* __attribute__((target("branch-protection=none"))) is AArch64's */
+/* FKI 7's per-slot calls are the single guest's below: a case's slot is what fki_slot_attach was told (attached) */
+static int host_claimed;	/* slot 0 claimed Linux CPUs 0 .. host_claimed-1 (mode 3 at EL1); 0: none */
+static int host_num_cpus_s(void);
+#define fki_num_cpus_s(s) host_num_cpus_s()
+#define fki_events_s(s) fki_events()
+#define fki_fault_unregister_s(s) fki_fault_unregister()
+#define fki_net_pending_s(s) fki_net_pending()
+#define fki_bind_cpu_s(s, ...) fki_bind_cpu(__VA_ARGS__)
+#define fki_cpu_mpidr_s(s, ...) fki_cpu_mpidr(__VA_ARGS__)
+#define fki_kick_cpu_s(s, ...) fki_kick_cpu(__VA_ARGS__)
+#define fki_thread_start_s(s, ...) fki_thread_start(__VA_ARGS__)
+#define fki_idle_until_s(s, ...) fki_idle_until(__VA_ARGS__)
+#define fki_contig_alloc_s(s, ...) fki_contig_alloc(__VA_ARGS__)
+#define fki_window_l1_s(s, ...) fki_window_l1(__VA_ARGS__)
+#define fki_window_l2_s(s, ...) fki_window_l2(__VA_ARGS__)
+#define fki_window_l2_set_s(s, ...) fki_window_l2_set(__VA_ARGS__)
+#define fki_window_l2_adopt_s(s, ...) fki_window_l2_adopt(__VA_ARGS__)
+#define fki_window_l2_restore_s(s, ...) fki_window_l2_restore(__VA_ARGS__)
+#define fki_fault_register_s(s, ...) fki_fault_register(__VA_ARGS__)
+#define fki_net_send_s(s, ...) fki_net_send(__VA_ARGS__)
+#define fki_net_recv_s(s, ...) fki_net_recv(__VA_ARGS__)
+#define fki_chan_open_s(s, ...) fki_chan_open(__VA_ARGS__)
+#define fki_chan_close_s(s, ...) fki_chan_close(__VA_ARGS__)
+#define fki_chan_reopen_s(s, ...) fki_chan_reopen(__VA_ARGS__)
+#define fki_chan_read_s(s, ...) fki_chan_read(__VA_ARGS__)
+#define fki_chan_write_s(s, ...) fki_chan_write(__VA_ARGS__)
+#define fki_chan_state_s(s, ...) fki_chan_state(__VA_ARGS__)
+static __thread int host_in_fki;	/* this thread is inside fki_enter() */
+static int dk_sync_fn(void *);
+static int wait_count(int *what, int n);
+static const void *host_hold_at;
+static int host_held, host_hold_release;
+static void host_atomic_hold(const void *p);
+#define __atomic_load_n(p, m) ({ __typeof__(*(p)) v_ = __atomic_load_n(p, m); host_atomic_hold((const void *)(p)); v_; })
+#define __atomic_store_n(p, v, m) ({ __atomic_store_n(p, v, m); host_atomic_hold((const void *)(p)); })
 #include "../xnu_main.c"
 #include "../macho.c"
 #include "../adt.c"
+#undef __atomic_load_n
+#undef __atomic_store_n
+
+static int host_num_cpus_s(void) { return host_claimed ? host_claimed : fki_num_cpus(); }
 
 /* ---- the host (fki.h) ---- */
 static struct { const char *name; const void *data; unsigned long size; } firmware[3];
 static int held;			/* regions and firmware files the module has and has not given back */
-static char last_log[200], cc_sha[65];
+static char last_log[200], cc_sha[65], host_xpd_line[80];
 /* the host a case runs on: Linux at EL1, 4 CPUs whose MPIDRs are their numbers, a 24 MHz counter, 1 GB to give */
 static unsigned long host_caps = FKI_CAP_EXEC_ONLY | FKI_CAP_PAC;	/* fki_arm64.c's */
 static int host_cpus = 4, host_files;	/* host_files: its files can be opened (hostdisk=) */
 static fki_u64 host_hz = 24000000, (*host_mpidr)(int cpu);
+static fki_u64 host_counter, host_counter_step = 1000;
 static unsigned long host_head;		/* not 0: a region of more than 1 GB is given, with only this much of it behind it */
 static struct { unsigned char *va; unsigned long size; } region;	/* the region the module was given */
 static struct { unsigned long fn, arg; int calls; } entered;	/* what XNU was entered with */
 static fki_u64 asked;			/* what mode 3 last asked for as XNU's memory (a test has none to give) */
 
 void test_bug(void) { printf("BUG()\n"); abort(); }
+static struct { int held, slot, n, cpu0; unsigned long lo, hi; } attached = { .cpu0 = -2 };	/* fki_slot_attach's */
+int fki_slot_attach(unsigned int slot, const int *cpus, unsigned int n, unsigned long lo, unsigned long hi)
+{
+	attached.held++; attached.slot = slot; attached.n = n; attached.cpu0 = cpus ? cpus[0] : -1; attached.lo = lo; attached.hi = hi;
+	return 0;
+}
+void fki_slot_detach(unsigned int slot) { if (slot == (unsigned)attached.slot) attached.held--; }
 int fki_version(void) { return FKI_VERSION; }
 unsigned long fki_caps(void) { return host_caps; }
 void fki_log(const char *s, unsigned long len)
 {
 	static const char sha[] = "xnu: EL0 corecrypto unpatched sha256: ";
+	static const char xpdl[] = "xnu-xpd on cpu";
 
 	printf("fki: %.*s\n", (int)len, s);
 	snprintf(last_log, sizeof(last_log), "%.*s", (int)len, s);
 	if (len >= sizeof(sha) - 1 + 64 && !memcmp(s, sha, sizeof(sha) - 1))
 		snprintf(cc_sha, sizeof(cc_sha), "%.64s", s + sizeof(sha) - 1);
+	for (unsigned long i = 0; i + sizeof(xpdl) - 1 <= len; i++)
+		if (!memcmp(s + i, xpdl, sizeof(xpdl) - 1)) {
+			snprintf(host_xpd_line, sizeof(host_xpd_line), "%.*s", (int)len, s);
+			break;
+		}
 }
 void fki_log_alert(const char *s, unsigned long len) { fki_log(s, len); }
 int fki_region_alloc(unsigned long size, struct fki_region *r)
@@ -82,11 +137,19 @@ int fki_blob_get(const char *name, const void **data, unsigned long *size, void 
 	return -2;
 }
 void fki_blob_put(void *handle) { free(handle); held--; }
-unsigned long fki_enter(const struct fki_pac_keys *foreign, struct fki_pac_keys *saved) { return 0; }
+static int xpd_cpus_inflate;
+unsigned long fki_enter(const struct fki_pac_keys *foreign, struct fki_pac_keys *saved)
+{
+	if (xpd_cpus_inflate) {
+		cpus = LINUX64_XPD_RINGS + 1;
+		xpd_cpus_inflate = 0;
+	}
+	return 0;
+}
 void fki_leave(unsigned long cookie, const struct fki_pac_keys *saved) {}
 int fki_pac_swap(const struct fki_pac_keys *load, struct fki_pac_keys *save) { return 0; }
 fki_u64 fki_counter_frequency(void) { return host_hz; }
-fki_u64 fki_counter(void) { static fki_u64 c; return c += 1000; }
+fki_u64 fki_counter(void) { return __atomic_add_fetch(&host_counter, host_counter_step, __ATOMIC_RELAXED); }
 void fki_random(void *buf, unsigned long len) { memset(buf, 0x5a, len); }
 int fki_random_wait(void) { return 0; }
 void fki_realtime(fki_u64 *sec, fki_u64 *nsec) { *sec = *nsec = 0; }
@@ -97,27 +160,227 @@ static unsigned int host_kicked_mask;
 void fki_kick_cpu(int cpu) { if (cpu >= 0 && cpu < 32) host_kicked_mask |= 1u << cpu; }
 void fki_idle_until(fki_u64 deadline, fki_u64 max_ns, const volatile unsigned int *wake) {}
 void fki_yield(void) {}
-void fki_msleep(unsigned int ms) {}
 void fki_icache_flush(unsigned long va, unsigned long size) {}
-int fki_fault_register(unsigned long lo, unsigned long hi, int (*h)(unsigned long, unsigned long, void *)) { return 0; }
-void fki_fault_unregister(void) {}
+static int host_fault_err, host_fault_registers, host_fault_unregisters, host_fault_registered;
+int fki_fault_register(unsigned long lo, unsigned long hi, int (*h)(unsigned long, unsigned long, void *))
+{
+	if (host_fault_err) return host_fault_err;
+	host_fault_registers++; host_fault_registered = 1;
+	return 0;
+}
+void fki_fault_unregister(void) { if (!host_fault_registered) return; host_fault_unregisters++; host_fault_registered = 0; }
 unsigned long fki_regs_pc(void *regs) { return 0; }
 unsigned long fki_regs_lr(void *regs) { return 0; }
 unsigned long fki_regs_pstate(void *regs) { return 0; }
 unsigned long fki_regs_reg(void *regs, unsigned int n) { return 0; }
 void fki_regs_set_pc(void *regs, unsigned long pc) {}
 void fki_regs_set_reg(void *regs, unsigned int n, unsigned long v) {}
-/* no helper thread runs, no network or host calls in a test; the rest as fki_arm64.c answers for an EL0 host's calls */
-void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name) { return &held; }	/* made, and never run */
-void fki_thread_stop(void *thread) {}
-int fki_thread_should_stop(void) { return 1; }
-void fki_thread_wait(const volatile unsigned long *flag) {}
-void fki_thread_wake(void *thread) {}
+/*
+ * The module's helper threads: the disk flush's runs, and the XPD drain's when a case asks for it. The others are said
+ * made and never run. host_worker_slept counts what the flush's fki_msleep was asked for; the test itself does not wait for it.
+ */
+struct host_thread { pthread_t t; int (*fn)(void *); void *arg; int stop, done; };
+static pthread_mutex_t host_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t host_cv = PTHREAD_COND_INITIALIZER;
+static __thread struct host_thread *host_self;
+static int host_workers;
+static unsigned long host_worker_slept;
+static int host_msleep_steps, host_msleep_largest, host_msleep_stop_after;
+static int host_ctx_errors;
+static int host_worker_cpu = -1;
+static int host_worker_parked;
+static int host_wakes;
+static int host_xpd_run;
+static int host_xpd_cpu = -1, host_xpd_rt, host_xpd_fallback;
+static unsigned long host_xpd_sleep_seq, host_xpd_release_seq;
+static unsigned int host_xpd_sleep_min, host_xpd_sleep_max;
+static int host_xpd_sleep_kind;
+enum { XPD_SLEEP_MS = 1, XPD_SLEEP_US = 2 };
+static void host_atomic_hold(const void *p)
+{
+	if (!host_self || host_self->fn != dk_sync_fn) return;
+	if (p != __atomic_load_n(&host_hold_at, __ATOMIC_SEQ_CST)) return;
+	__atomic_store_n(&host_hold_at, (const void *)0, __ATOMIC_SEQ_CST);	/* one shot */
+	pthread_mutex_lock(&host_mu);
+	__atomic_store_n(&host_held, 1, __ATOMIC_SEQ_CST);
+	pthread_cond_broadcast(&host_cv);
+	while (!__atomic_load_n(&host_hold_release, __ATOMIC_SEQ_CST))
+		pthread_cond_wait(&host_cv, &host_mu);
+	pthread_mutex_unlock(&host_mu);
+}
+static void hold_arm(const void *p)
+{
+	pthread_mutex_lock(&host_mu);
+	__atomic_store_n(&host_held, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&host_hold_release, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&host_hold_at, p, __ATOMIC_SEQ_CST);
+	pthread_mutex_unlock(&host_mu);
+}
+static int wait_held(void) { return wait_count(&host_held, 1); }
+static void hold_release(void)
+{
+	pthread_mutex_lock(&host_mu);
+	__atomic_store_n(&host_hold_release, 1, __ATOMIC_SEQ_CST);
+	pthread_cond_broadcast(&host_cv);
+	pthread_mutex_unlock(&host_mu);
+}
+static void *host_thread_main(void *p)
+{
+	struct host_thread *h = p;
+
+	host_self = h;
+	h->fn(h->arg);
+	pthread_mutex_lock(&host_mu);
+	h->done = 1;
+	pthread_cond_broadcast(&host_cv);
+	pthread_mutex_unlock(&host_mu);
+	return 0;
+}
+static void *host_thread_make(int (*fn)(void *), void *arg, int cpu)
+{
+	struct host_thread *h;
+
+	if (fn != dk_sync_fn && !(host_xpd_run && fn == xpd_drain_fn)) return &held;	/* made, and never run */
+	h = calloc(1, sizeof(*h));
+	if (!h) return 0;
+	h->fn = fn; h->arg = arg;
+	held++; host_workers++;
+	if (pthread_create(&h->t, 0, host_thread_main, h)) { free(h); held--; host_workers--; return 0; }
+	host_worker_cpu = cpu;
+	return h;
+}
+void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name)
+{
+	if (cpu < 0 || cpu >= (host_claimed ? host_claimed : host_cpus)) return 0;	/* as fki_cpu_map_s: one of the slot's CPUs or refused */
+	if (fn == xpd_drain_fn) { host_xpd_cpu = cpu; host_xpd_rt = 0; }
+	return host_thread_make(fn, arg, cpu);
+}
+void *fki_thread_start_host(int (*fn)(void *), void *arg, int rt, int *cpu_out, const char *name)
+{
+	int c, cpu = -1;
+
+	for (c = 0; c < host_cpus; c++)
+		if (c >= host_claimed) cpu = c;
+	if (cpu < 0) {
+		cpu = host_cpus - 1;
+		host_xpd_fallback = 1;
+		rt = 0;		/* as fki-ko: never FIFO on a foreign kernel's CPU */
+	}
+	if (fn == xpd_drain_fn) { host_xpd_cpu = cpu; host_xpd_rt = rt; }
+	*cpu_out = cpu;
+	return host_thread_make(fn, arg, cpu);
+}
+void fki_thread_stop(void *thread)
+{
+	struct host_thread *h = thread;
+
+	if (!thread || thread == &held) return;
+	pthread_mutex_lock(&host_mu);
+	h->stop = 1;
+	pthread_cond_broadcast(&host_cv);
+	pthread_mutex_unlock(&host_mu);
+	pthread_join(h->t, 0);
+	free(h);
+	held--; host_workers--;
+}
+int fki_thread_should_stop(void)
+{
+	int stop = 1;
+
+	if (!host_self) return 1;
+	pthread_mutex_lock(&host_mu);
+	stop = host_self->stop;
+	pthread_mutex_unlock(&host_mu);
+	return stop;
+}
+void fki_thread_wait(const volatile unsigned long *flag)
+{
+	if (!host_self) return;
+	pthread_mutex_lock(&host_mu);
+	while (!__atomic_load_n(flag, __ATOMIC_SEQ_CST) && !host_self->stop) {
+		__atomic_add_fetch(&host_worker_parked, 1, __ATOMIC_RELAXED);
+		pthread_cond_wait(&host_cv, &host_mu);
+	}
+	pthread_mutex_unlock(&host_mu);
+}
+void fki_thread_wake(void *thread)
+{
+	__atomic_add_fetch(&host_wakes, 1, __ATOMIC_RELAXED);
+	pthread_mutex_lock(&host_mu);
+	pthread_cond_broadcast(&host_cv);
+	pthread_mutex_unlock(&host_mu);
+}
+static void host_xpd_sleep(unsigned int min_us, unsigned int max_us, int kind)
+{
+	unsigned long seq;
+
+	pthread_mutex_lock(&host_mu);
+	seq = ++host_xpd_sleep_seq;
+	host_xpd_sleep_min = min_us;
+	host_xpd_sleep_max = max_us;
+	host_xpd_sleep_kind = kind;
+	pthread_cond_broadcast(&host_cv);
+	while (!host_self->stop && host_xpd_release_seq < seq)
+		pthread_cond_wait(&host_cv, &host_mu);
+	pthread_mutex_unlock(&host_mu);
+}
+static int xpd_wait_sleep(struct host_thread *h, unsigned long seq, unsigned int *min_us, unsigned int *max_us, int *kind)
+{
+	int ok;
+
+	pthread_mutex_lock(&host_mu);
+	while (host_xpd_sleep_seq < seq && !h->done)
+		pthread_cond_wait(&host_cv, &host_mu);
+	ok = host_xpd_sleep_seq >= seq;
+	if (ok) {
+		*min_us = host_xpd_sleep_min;
+		*max_us = host_xpd_sleep_max;
+		*kind = host_xpd_sleep_kind;
+	}
+	pthread_mutex_unlock(&host_mu);
+	return ok;
+}
+static void xpd_release_sleep(void)
+{
+	pthread_mutex_lock(&host_mu);
+	if (host_xpd_release_seq < host_xpd_sleep_seq)
+		host_xpd_release_seq = host_xpd_sleep_seq;
+	pthread_cond_broadcast(&host_cv);
+	pthread_mutex_unlock(&host_mu);
+}
+void fki_msleep(unsigned int ms)
+{
+	int step;
+
+	if (!host_self) return;
+	if (host_self->fn == xpd_drain_fn) {
+		host_xpd_sleep(ms, ms, XPD_SLEEP_MS);
+		return;
+	}
+	__atomic_add_fetch(&host_worker_slept, ms, __ATOMIC_RELAXED);
+	if ((int)ms > host_msleep_largest) host_msleep_largest = (int)ms;
+	step = __atomic_add_fetch(&host_msleep_steps, 1, __ATOMIC_RELAXED);
+	if (step == __atomic_load_n(&host_msleep_stop_after, __ATOMIC_RELAXED)) {
+		pthread_mutex_lock(&host_mu);
+		while (!host_self->stop)
+			pthread_cond_wait(&host_cv, &host_mu);
+		pthread_mutex_unlock(&host_mu);
+	}
+}
+void fki_usleep(unsigned int min_us, unsigned int max_us)
+{
+	if (host_self && host_self->fn == xpd_drain_fn)
+		host_xpd_sleep(min_us, max_us, XPD_SLEEP_US);
+}
 /*
  * A host file is 1 MB long when opened. Read past that (what was appended after the load, as input_in's records are):
- * host_in, or host_in_err when it is not 0. fki_file_sync answers host_sync and counts the calls.
+ * host_in, or host_in_err when it is not 0. fki_file_sync counts it begun in host_syncs at entry, waits when
+ * host_sync_hold is set until host_sync_released names its number, sleeps host_sync_ms, answers host_sync, and counts
+ * it done in host_syncs_done. host_closed_syncing: the disk's file was closed with a sync still running.
+ * host_in_fki says whether this thread is inside fki_enter(); fki_file_sync is FKI's call for there, fki_file_sync_task a host thread's.
  */
-static const void *host_in; static unsigned long host_in_len; static long host_in_err, host_sync; static int host_syncs;
+static const void *host_in; static unsigned long host_in_len; static long host_in_err, host_sync;
+static int host_syncs, host_syncs_done, host_sync_ms, host_sync_running, host_sync_hold, host_sync_released, host_closed_syncing;
 void *fki_file_open(const char *path, int writable, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off)
 {
@@ -129,9 +392,53 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
 	memcpy(buf, (const char *)host_in + off, len);
 	return (long)len;
 }
-long fki_file_sync(void *file) { host_syncs++; return host_sync; }
-long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off) { return -9; }
-void fki_file_close(void *file) {}
+long fki_file_rw_direct(void *file, int write, void *kva, unsigned long len, fki_u64 off) { return -22; }	/* (no DRAM of XNU's here) */
+static long host_file_sync(void *file, int task)
+{
+	int n;
+	long r;
+
+	if (!file) return -9;
+	if (task ? host_in_fki : !host_in_fki) {
+		__atomic_add_fetch(&host_ctx_errors, 1, __ATOMIC_RELAXED);
+		if (task)
+			printf("test: fki_file_sync_task called inside fki_enter(): FKI allows it only from a host thread\n");
+		else
+			printf("test: fki_file_sync called outside fki_enter() (a host thread): FKI allows it only inside fki_enter(); a host thread uses fki_file_sync_task\n");
+		fflush(stdout);
+	}
+	n = __atomic_add_fetch(&host_syncs, 1, __ATOMIC_SEQ_CST);
+
+	__atomic_store_n(&host_sync_running, 1, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&host_sync_hold, __ATOMIC_SEQ_CST)) {
+		pthread_mutex_lock(&host_mu);
+		while (__atomic_load_n(&host_sync_released, __ATOMIC_SEQ_CST) < n)
+			pthread_cond_wait(&host_cv, &host_mu);
+		pthread_mutex_unlock(&host_mu);
+	}
+	if (host_sync_ms > 0) {
+		struct timespec ts = { host_sync_ms / 1000, (host_sync_ms % 1000) * 1000000L };
+
+		nanosleep(&ts, 0);
+	}
+	r = host_sync;
+	__atomic_store_n(&host_sync_running, 0, __ATOMIC_SEQ_CST);
+	__atomic_add_fetch(&host_syncs_done, 1, __ATOMIC_SEQ_CST);
+	return r;
+}
+long fki_file_sync(void *file) { return host_file_sync(file, 0); }
+long fki_file_sync_task(void *file) { return host_file_sync(file, 1); }
+long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
+{
+	if (host_xpd_run && file && off <= 1ULL << 20 && len <= (1ULL << 20) - off)
+		return (long)len;
+	return -9;
+}
+void fki_file_close(void *file)
+{
+	if (file == dk_file && __atomic_load_n(&host_sync_running, __ATOMIC_SEQ_CST))
+		__atomic_store_n(&host_closed_syncing, 1, __ATOMIC_SEQ_CST);
+}
 long fki_net_send(const void *frame, unsigned long len) { return -19; }
 long fki_net_recv(void *buf, unsigned long len) { return 0; }
 long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long max) { return -19; }
@@ -223,6 +530,13 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r) { asked = size; r
 void fki_contig_free(struct fki_region *r) {}
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa) { return -95; }
 void fki_window_set(unsigned long long *slot, fki_u64 desc) {}
+static unsigned host_page_shift = 12;
+unsigned fki_page_shift(void) { return host_page_shift; }
+int fki_window_l2(unsigned long va, unsigned long long **l2_va, fki_u64 *l2_pa) { return -95; }
+int fki_window_l2_set(unsigned long va, fki_u64 desc) { return -95; }
+int fki_window_l2_adopt(unsigned long va, unsigned long long *new_l2_va, fki_u64 new_desc, unsigned lo, unsigned hi,
+			fki_u64 *old_desc) { return -95; }
+void fki_window_l2_restore(unsigned long va, unsigned long long *cur_l2_va, fki_u64 old_desc, unsigned lo, unsigned hi) {}
 int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { asked = size; return -12; }
 int fki_kmem_alias(struct fki_region *r, unsigned long va, unsigned long size) { return -95; }
 void fki_kmem_free(struct fki_region *r) {}
@@ -252,16 +566,34 @@ int fki_utcb_fpu_write(void *utcb, const void *buf, unsigned long len) { return 
 static void (*in_run)(void);		/* a case's: XNU's calls into the host while it runs, before the one that ends the run */
 long xnu_world_call(unsigned long fn, unsigned long arg)
 {
+	int was = host_in_fki;
+	long r;
+
+	host_in_fki = 1;
 	entered.fn = fn; entered.arg = arg; entered.calls++;
 	if (in_run) in_run();
 	stop_state |= STOP_COMMIT;	/* a call that ends the run commits the stop: by the compare-and-swap, here */
-	return xnu_hook(LINUX64_CALL_HALT, 0, 0);
+	r = xnu_hook(LINUX64_CALL_HALT, 0, 0);
+	host_in_fki = was;
+	return r;
 }
 long xnu_world_call_el0(unsigned long fn, unsigned long arg) { return xnu_world_call(fn, arg); }
 void xnu_world_upcall(void) {}
 void xnu_world_upcall_el0(void) {}
 void xnu_world_fault_abort(void) {}
 void xnu_fault_tramp(void) {}
+
+/* one of XNU's CPUs makes the call: inside fki_enter() */
+static long xnu_call(unsigned long call, unsigned long a1, unsigned long a2)
+{
+	int was = host_in_fki;
+	long r;
+
+	host_in_fki = 1;
+	r = xnu_hook_body(call, a1, a2);
+	host_in_fki = was;
+	return r;
+}
 
 /* ---- images: file offset = address - KV ---- */
 #define KV 0xfffffff007004000ULL	/* where a kernel is linked */
@@ -729,6 +1061,7 @@ static int insmod(int want, int (*loaded)(void))
 	if (!err && loaded) bad |= loaded();
 	if (!err) xnu_exit();
 	if (held) { printf("test: %d regions or firmware files still held\n", held); bad = 1; }
+	if (host_ctx_errors) { printf("test: %d FKI calls made from the wrong context\n", host_ctx_errors); bad = 1; }
 	return bad;
 }
 
@@ -976,16 +1309,18 @@ static int c_rd_512(void) { small(); blobs(137 * 512, 0); return insmod(0, hande
 static int c_tc_only(void) { small(); blobs(0, 16384 - 8); fb_width = want.fb_w = 0; return insmod(0, handed); }	/* with its header, 16 KB exactly */
 static int c_hostdisk(void) { small(); host_files = 1; hostdisk = "/var/tmp/root.img"; want.md0 = 1; return insmod(0, handed); }
 
+static int run_bad;
+
 /* disk=: a flush is the host's fsync of its file, its error as it is; without disk=, -ENXIO and no fsync */
 static int synced(void)
 {
 	long long r = 1;
 	int bad = 0;
 
-	xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	xnu_call(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
 	CK(r == 0 && host_syncs == 1, "a flush: %lld after %d fsyncs, not 0 after 1", r, host_syncs);
 	host_sync = -5;
-	xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	xnu_call(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
 	CK(r == -5 && host_syncs == 2, "a flush whose fsync fails with -EIO: %lld after %d fsyncs", r, host_syncs);
 	return bad;
 }
@@ -995,11 +1330,1077 @@ static int not_synced(void)
 	long long r = 1;
 	int bad = 0;
 
-	xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	xnu_call(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
 	CK(r == -6 && host_syncs == 0, "a flush without a disk: %lld after %d fsyncs, not -6 after 0", r, host_syncs);
 	return bad;
 }
 static int c_disk_sync_none(void) { small(); return insmod(0, not_synced); }
+
+static unsigned long start_sync(void);
+static long long poll_until(unsigned long t, int want_done, int *problem);
+static int poll_ck(unsigned long t, int problem, int want_done);
+
+/* the flush's thread is on the first CPU XNU does not run on, never monitor_cpu */
+static int disk_worker_cpu_after(int want)
+{
+	int bad = 0;
+
+	CK(host_worker_cpu == want, "the flush thread is on CPU %d, not %d", host_worker_cpu, want);
+	return bad;
+}
+static int c_disk_worker_cpu(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; cpus = want.cpus = 2;
+	return insmod(0, 0) || disk_worker_cpu_after(2);
+}
+static void disk_worker_monitor_bad_in_run(void)
+{
+	unsigned long t = start_sync();
+	long long r;
+	int bad = 0, problem;
+
+	r = poll_until(t, 1, &problem);
+	bad |= poll_ck(t, problem, 1);
+	CK(r == 0, "POLL of the flush with monitor_cpu outside the slot is %lld, not 0", r);
+	run_bad = bad;
+}
+static int disk_worker_monitor_bad_after(void)
+{
+	int bad = run_bad;
+
+	CK(host_worker_cpu == 2, "with monitor_cpu outside the slot the flush thread is on CPU %d, not 2", host_worker_cpu);
+	return bad;
+}
+static int c_disk_worker_monitor_bad(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; cpus = want.cpus = 2; monitor_cpu = 99;
+	in_run = disk_worker_monitor_bad_in_run;
+	return insmod(0, disk_worker_monitor_bad_after);
+}
+static int c_disk_worker_monitor_none(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; cpus = want.cpus = 2; monitor_cpu = -1;
+	return insmod(0, 0) || disk_worker_cpu_after(2);
+}
+static int c_disk_worker_last_cpu(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; cpus = want.cpus = 4;
+	return insmod(0, 0) || disk_worker_cpu_after(3);
+}
+
+static long long now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static void wait_a_ms(void)
+{
+	struct timespec ts = { 0, 1000000 };
+
+	nanosleep(&ts, 0);
+}
+static int wait_count(int *what, int n)
+{
+	long long end = now_ms() + 30000;
+
+	while (__atomic_load_n(what, __ATOMIC_SEQ_CST) < n) {
+		if (now_ms() >= end) return 0;
+		wait_a_ms();
+	}
+	return 1;
+}
+static void release_sync(int n)
+{
+	pthread_mutex_lock(&host_mu);
+	__atomic_store_n(&host_sync_released, n, __ATOMIC_SEQ_CST);
+	pthread_cond_broadcast(&host_cv);
+	pthread_mutex_unlock(&host_mu);
+}
+static unsigned long start_sync(void)
+{
+	u64_t t = 0;
+
+	xnu_call(LINUX64_CALL_DISK_SYNC_START, (unsigned long)&t, 0);
+	return t;
+}
+static long long poll_sync(unsigned long t)
+{
+	long long r = 1;
+
+	xnu_call(LINUX64_CALL_DISK_SYNC_POLL, t, (unsigned long)&r);
+	return r;
+}
+#define POLL_TIMEOUT 1
+#define POLL_EARLY 2
+static long long poll_until(unsigned long t, int want_done, int *problem)
+{
+	long long end = now_ms() + 30000, r;
+
+	*problem = 0;
+	for (;;) {
+		r = poll_sync(t);
+		if (r != 1) break;
+		if (now_ms() >= end) { *problem |= POLL_TIMEOUT; return r; }
+		wait_a_ms();
+	}
+	if (__atomic_load_n(&host_syncs_done, __ATOMIC_SEQ_CST) < want_done) *problem |= POLL_EARLY;
+	return r;
+}
+static int poll_ck(unsigned long t, int problem, int want_done)
+{
+	int bad = 0;
+
+	CK(!(problem & POLL_TIMEOUT), "POLL of ticket %lu was still 1 after 30 s", t);
+	CK(!(problem & POLL_EARLY), "POLL of ticket %lu answered before fsync %d finished", t, want_done);
+	return bad;
+}
+
+/* a slow fsync does not hold START's caller; POLL says when the fsync that began after the ticket finished */
+static void disk_sync_slow_in_run(void)
+{
+	unsigned long t;
+	long long t0, dt, r;
+	int bad = 0, problem;
+
+	host_sync_ms = 3000;
+	t0 = now_ms();
+	t = start_sync();
+	dt = now_ms() - t0;
+	CK(dt < 100, "START of a flush with a 3000 ms host fsync took %lld ms, not under 100 ms", dt);
+	CK(t == 1, "the first flush's ticket is %lu, not 1", t);
+	CK(poll_sync(t) == 1, "POLL of a flush whose fsync is running is not 1");
+	r = poll_until(t, 1, &problem);
+	bad |= poll_ck(t, problem, 1);
+	CK(r == 0, "POLL of the finished flush is %lld, not 0", r);
+	CK(__atomic_load_n(&host_syncs_done, __ATOMIC_SEQ_CST) == 1, "%d fsyncs done, not 1", host_syncs_done);
+	run_bad = bad;
+}
+static int disk_sync_slow_after(void)
+{
+	int bad = run_bad;
+
+	CK(host_syncs == 1, "a slow flush: %d fsyncs, not 1", host_syncs);
+	return bad;
+}
+static int c_disk_sync_slow(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_sync_slow_in_run;
+	return insmod(0, disk_sync_slow_after);
+}
+
+/* a failed fsync's errno is its ticket's answer, and a later successful fsync does not clear it */
+static void disk_sync_eio_in_run(void)
+{
+	unsigned long t1, t2;
+	long long r;
+	int bad = 0, problem;
+
+	host_sync = -5; sync_delay_ms = 7;
+	t1 = start_sync();
+	CK(t1 == 1, "the first flush's ticket is %lu, not 1", t1);
+	r = poll_until(t1, 1, &problem);
+	bad |= poll_ck(t1, problem, 1);
+	CK(r == -5, "POLL of the failed flush is %lld, not -EIO", r);
+	host_sync = 0;
+	t2 = start_sync();
+	CK(t2 == 2, "the second flush's ticket is %lu, not 2", t2);
+	r = poll_until(t2, 2, &problem);
+	bad |= poll_ck(t2, problem, 2);
+	CK(r == 0, "POLL of the successful flush is %lld, not 0", r);
+	CK(poll_sync(t1) == -5, "the first ticket's -EIO is %lld after a later fsync succeeded", poll_sync(t1));
+	run_bad = bad;
+}
+static int disk_sync_eio_after(void)
+{
+	int bad = run_bad;
+
+	CK(host_syncs == 2, "two flushes: %d fsyncs, not 2", host_syncs);
+	CK(host_worker_slept == 14, "sync_delay_ms made the flush thread sleep %lu ms, not 14", host_worker_slept);
+	return bad;
+}
+static int c_disk_sync_eio(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_sync_eio_in_run;
+	return insmod(0, disk_sync_eio_after);
+}
+
+/* a write-back error belongs to every ticket given out before the failing fsync returned */
+static void disk_sync_eio_covered_in_run(void)
+{
+	unsigned long t1, t2, t3;
+	long long r;
+	int bad = 0, problem;
+
+	host_sync_hold = 1; host_sync = -5;
+	t1 = start_sync();
+	CK(t1 == 1, "the first flush's ticket is %lu, not 1", t1);
+	CK(wait_count(&host_syncs, 1), "the first fsync did not begin");
+	t2 = start_sync();
+	CK(t2 == 2, "the ticket taken during the failing fsync is %lu, not 2", t2);
+	release_sync(1);
+	r = poll_until(t1, 1, &problem);
+	bad |= poll_ck(t1, problem, 1);
+	CK(r == -5, "POLL of the failed flush is %lld, not -EIO", r);
+	CK(wait_count(&host_syncs, 2), "the second fsync did not begin");
+	__atomic_store_n(&host_sync, 0, __ATOMIC_SEQ_CST);
+	release_sync(2);
+	r = poll_until(t2, 2, &problem);
+	bad |= poll_ck(t2, problem, 2);
+	CK(r == -5, "POLL of the ticket taken during the failing fsync is %lld, not -EIO", r);
+	t3 = start_sync();
+	CK(t3 == 3, "the ticket taken after the failure returned is %lu, not 3", t3);
+	CK(wait_count(&host_syncs, 3), "the third fsync did not begin");
+	release_sync(3);
+	r = poll_until(t3, 3, &problem);
+	bad |= poll_ck(t3, problem, 3);
+	CK(r == 0, "POLL of the ticket taken after the failure returned is %lld, not 0", r);
+	CK(poll_sync(t1) == -5, "the first ticket's -EIO is %lld after a later fsync succeeded", poll_sync(t1));
+	run_bad = bad;
+}
+static int disk_sync_eio_covered_after(void)
+{
+	int bad = run_bad;
+
+	CK(host_syncs == 3, "the covered-error flush: %d fsyncs, not 3", host_syncs);
+	return bad;
+}
+static int c_disk_sync_eio_covered(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_sync_eio_covered_in_run;
+	return insmod(0, disk_sync_eio_covered_after);
+}
+
+/* sync_delay_ms is clamped and slept in steps, and a stop ends the delay but not the flush it delayed */
+static void disk_sync_delay_clamped_in_run(void)
+{
+	unsigned long t = start_sync();
+	long long r;
+	int bad = 0, problem;
+
+	r = poll_until(t, 1, &problem);
+	bad |= poll_ck(t, problem, 1);
+	CK(r == 0, "POLL of the delayed flush is %lld, not 0", r);
+	run_bad = bad;
+}
+static int disk_sync_delay_clamped_after(void)
+{
+	int bad = run_bad;
+
+	CK(host_worker_slept == 60000, "sync_delay_ms of 2147483647 made the flush thread sleep %lu ms, not 60000", host_worker_slept);
+	CK(host_msleep_largest <= 100, "the largest sleep step is %d ms, not at most 100", host_msleep_largest);
+	return bad;
+}
+static int c_disk_sync_delay_clamped(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; sync_delay_ms = 2147483647;
+	in_run = disk_sync_delay_clamped_in_run;
+	return insmod(0, disk_sync_delay_clamped_after);
+}
+static void disk_sync_delay_stop_in_run(void)
+{
+	unsigned long t = start_sync();
+	int bad = 0;
+
+	CK(t == 1, "the stopped delay flush's ticket is %lu, not 1", t);
+	CK(wait_count(&host_msleep_steps, 3), "the flush thread did not reach the third sleep step");
+	run_bad = bad;
+}
+static int disk_sync_delay_stop_after(void)
+{
+	int bad = run_bad;
+
+	CK(host_msleep_steps == 3, "%d sleep steps after the stop, not exactly 3", host_msleep_steps);
+	CK(host_syncs == 1 && host_syncs_done == 1, "the stopped delay: %d fsyncs begun and %d done, not 1 and 1", host_syncs, host_syncs_done);
+	return bad;
+}
+static int c_disk_sync_delay_stop(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; sync_delay_ms = 2147483647; host_msleep_stop_after = 3;
+	in_run = disk_sync_delay_stop_in_run;
+	return insmod(0, disk_sync_delay_stop_after);
+}
+
+/* a failure after the helpers start stops them too: the flush thread is joined before the load unwinds */
+static int c_fault_register_stops_workers(void)
+{
+	int bad;
+
+	small(); sym("_linux64_kernel_fault", TARGET); firmware[0].size = st->stroff + st->strsize;
+	host_files = 1; disk = "/var/tmp/disk.img"; host_fault_err = -7;
+	bad = insmod(-7, 0);
+	CK(host_workers == 0, "%d flush threads still running after the failed load", host_workers);
+	CK(host_syncs == 0, "%d fsyncs after the failed load", host_syncs);
+	return bad;
+}
+
+/* a failure after XNU's fault handler is registered unregisters it before the load unwinds */
+static int fault_unregistered(void)
+{
+	int bad = 0;
+
+	CK(host_fault_registers == 1, "XNU's fault handler was registered %d times, not once", host_fault_registers);
+	CK(host_fault_unregisters == 1, "XNU's fault handler was unregistered %d times, not once", host_fault_unregisters);
+	CK(!host_fault_registered, "XNU's fault handler is still registered after the failed load");
+	return bad;
+}
+static xpd_u32 xpd_crc32_bitwise_ref(xpd_u32 crc, const void *p, unsigned long n)
+{
+	const unsigned char *b = p;
+
+	crc = ~crc;
+	while (n--) {
+		crc ^= *b++;
+		for (int k = 0; k < 8; k++)
+			crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+	}
+	return ~crc;
+}
+static void xpd_crc_random(unsigned char *b, unsigned long n, xpd_u32 x)
+{
+	for (unsigned long i = 0; i < n; i++) {
+		x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+		b[i] = (unsigned char)x;
+	}
+}
+static int c_xpd_crc32_table(void)
+{
+	static const unsigned long lens[] = { 0, 1, 2, 3, 7, 8, 9, 31, 32, 33, 255, 256, 511, 512, 513, 4095, 4096, 16384 };
+	static unsigned char bytes[16 * 1024];
+	int bad = 0;
+
+	CK(xpd_crc32_add(0, "123456789", 9) == 0xcbf43926u, "CRC32 of \"123456789\" is %#x, not zlib's 0xcbf43926",
+	    xpd_crc32_add(0, "123456789", 9));
+	for (unsigned t = 0; t < sizeof(lens) / sizeof(lens[0]); t++) {
+		unsigned long len = lens[t], split = len / 2;
+		xpd_u32 want, got;
+
+		for (unsigned long i = 0; i < len; i++) bytes[i] = (unsigned char)(i * 37 + len * 11 + 5);
+		want = xpd_crc32_bitwise_ref(0, bytes, len);
+		got = xpd_crc32_add(0, bytes, len);
+		CK(got == want, "fixed block of %lu bytes: table CRC %#x, bitwise %#x", len, got, want);
+		got = xpd_crc32_add(xpd_crc32_add(0, bytes, split), bytes + split, len - split);
+		CK(got == want, "fixed block of %lu bytes in two parts: table CRC %#x, bitwise %#x", len, got, want);
+		xpd_crc_random(bytes, len, 0x9e3779b9u ^ (xpd_u32)(len + 1));
+		want = xpd_crc32_bitwise_ref(0, bytes, len);
+		got = xpd_crc32_add(0, bytes, len);
+		CK(got == want, "pseudo-random block of %lu bytes: table CRC %#x, bitwise %#x", len, got, want);
+		got = xpd_crc32_add(0x12345678u, bytes, len);
+		CK(got == xpd_crc32_bitwise_ref(0x12345678u, bytes, len), "pseudo-random block of %lu bytes from CRC 0x12345678: table %#x, bitwise %#x",
+		    len, got, xpd_crc32_bitwise_ref(0x12345678u, bytes, len));
+	}
+	return bad;
+}
+
+#define XPD_TEST_MAP_VA (KV + 4 * PG)
+#define XPD_TEST_RING_VA (XPD_TEST_MAP_VA + LINUX64_CPU_SLOTS)
+#define XPD_TEST_RING_SPACE ((u64_t)LINUX64_CPU_SLOTS * LINUX64_XPD_RING_BYTES)
+_Static_assert(LINUX64_XPD_RING_NREC == 2048, "the XPD rings hold 2048 records");
+_Static_assert(LINUX64_XPD_RINGS == 3, "XPD tracing has three rings");
+_Static_assert(LINUX64_XPD_RINGS * LINUX64_XPD_RING_BYTES == 0x300c0, "the XPD buffer is 3 x (64 + 2048 * 32) bytes");
+_Static_assert(sizeof(xpd_stage) == 64 * 1024, "xnu.ko's XPD staging buffer is one whole 2048-record ring");
+
+static struct seg64 *xpd_image(void)
+{
+	struct seg64 *xpd;
+
+	small();
+	xpd = seg("__XPD", 4 * PG, 0, 3);
+	xpd->vmaddr = XPD_TEST_MAP_VA;
+	xpd->vmsize = LINUX64_CPU_SLOTS + XPD_TEST_RING_SPACE;
+	sym("_linux64_xpd", XPD_TEST_RING_VA);
+	sym("_linux64_xpd_map", XPD_TEST_MAP_VA);
+	xpd_log = (char *)"xpd.log";
+	return xpd;
+}
+static void xpd_image_done(void)
+{
+	firmware[0].size = st->stroff + st->strsize;
+	if (firmware[0].size < 4 * PG)
+		firmware[0].size = 4 * PG;
+}
+static void xpd_image_backed(struct seg64 *xpd)
+{
+	xpd->fileoff = 4 * PG;
+	xpd->filesize = 512;
+	xpd_image_done();
+	if (firmware[0].size < 4 * PG + 512)
+		firmware[0].size = 4 * PG + 512;
+}
+
+static int c_xpd_cpu_change_unregisters_fault(void)
+{
+	int bad;
+
+	xpd_image(); cpus = 2;
+	sym("_linux64_kernel_fault", TARGET);
+	xpd_image_done();
+	bad = insmod(-22, 0);	/* no linux64_cpu_entry: ring initialization saw two CPUs, the kernel runs one */
+	return bad | fault_unregistered();
+}
+
+static fki_u64 mpidr_xpd_sparse(int cpu)
+{
+	static const fki_u64 m[3] = { 0x201, 0x004, 0x100 };
+
+	return 0x80000000ULL | m[cpu];
+}
+static int xpd_map_sparse_loaded(void)
+{
+	static const unsigned char slots[3] = { 0x21, 0x04, 0x10 };
+	unsigned char *map = (unsigned char *)macho_sym(&img, "_linux64_xpd_map");
+	unsigned char *rings = (unsigned char *)macho_sym(&img, "_linux64_xpd");
+	int bad = 0;
+
+	CK(map && rings, "the XPD symbols are missing after a successful load");
+	if (!map || !rings) return 1;
+	for (unsigned s = 0; s < LINUX64_CPU_SLOTS; s++) {
+		unsigned want = 0;
+
+		for (unsigned c = 0; c < 3; c++)
+			if (slots[c] == s) want = c + 1;
+		CK(map[s] == want, "XPD map slot %u is %u, not %u", s, map[s], want);
+	}
+	for (unsigned c = 0; c < 3; c++) {
+		struct xpd_hdr *h = (struct xpd_hdr *)(rings + (u64_t)c * LINUX64_XPD_RING_BYTES);
+
+		CK(h->magic == XPD_MAGIC && h->nrec == LINUX64_XPD_RING_NREC && h->cpu == slots[c] && h->hz == host_hz,
+		    "XPD ring %u: magic %#x, nrec %u, cpu %u, hz %llu", c, h->magic, h->nrec, h->cpu, (unsigned long long)h->hz);
+	}
+	return bad;
+}
+static int c_xpd_map_sparse(void)
+{
+	xpd_image();
+	host_mpidr = mpidr_xpd_sparse;
+	cpus = 3;
+	sym("_linux64_cpu_entry", TARGET);
+	xpd_image_done();
+	return insmod(0, xpd_map_sparse_loaded);
+}
+static int xpd_g6_cpus;
+static void xpd_g6_in_run(void) { xpd_g6_cpus = xpd_cpus; }
+static int xpd_g6_loaded(void)
+{
+	unsigned char *map = (unsigned char *)macho_sym(&img, "_linux64_xpd_map");
+	unsigned char *rings = (unsigned char *)macho_sym(&img, "_linux64_xpd");
+	int bad = 0;
+
+	CK(map && rings, "the G6 XPD symbols are missing after a successful load");
+	if (!map || !rings) return 1;
+	CK(xpd_g6_cpus == 3, "the G6 geometry initialized XPD for %d CPUs, not 3", xpd_g6_cpus);
+	for (unsigned s = 0; s < LINUX64_CPU_SLOTS; s++) {
+		unsigned want = s < 3 ? s + 1 : 0;
+
+		CK(map[s] == want, "G6 XPD map slot %u is %u, not %u", s, map[s], want);
+	}
+	for (unsigned c = 0; c < 3; c++) {
+		struct xpd_hdr *h = (struct xpd_hdr *)(rings + (u64_t)c * LINUX64_XPD_RING_BYTES);
+
+		CK(xpd_ring_geometry(h, c, host_hz), "G6 XPD ring %u failed its 2048-record geometry check", c);
+	}
+	return bad;
+}
+static int c_xpd_g6_geometry(void)
+{
+	xpd_image();
+	cpus = 3;
+	sym("_linux64_cpu_entry", TARGET);
+	xpd_image_done();
+	in_run = xpd_g6_in_run;
+	return insmod(0, xpd_g6_loaded);
+}
+static int xpd_host_cpu3_loaded(void)
+{
+	int bad = 0;
+
+	CK(host_xpd_cpu == 3 && host_xpd_rt == 1 && !host_xpd_fallback,
+	    "xnu-xpd is on CPU %d (rt %d), not CPU 3 (rt 1)", host_xpd_cpu, host_xpd_rt);
+	CK(!strcmp(host_xpd_line, "xnu: xnu-xpd on cpu 3 rt 1"), "the xnu-xpd CPU log line is \"%s\"", host_xpd_line);
+	return bad;
+}
+static int c_xpd_host_cpu(void)
+{
+	xpd_image();
+	host_cpus = 4; host_claimed = 3; cpus = 3;
+	sym("_linux64_cpu_entry", TARGET);
+	xpd_image_done();
+	return insmod(0, xpd_host_cpu3_loaded);
+}
+static int xpd_host_cpu8_loaded(void)
+{
+	int bad = 0;
+
+	CK(host_xpd_cpu == 7 && host_xpd_rt == 1 && !host_xpd_fallback,
+	    "xnu-xpd is on CPU %d (rt %d), not CPU 7 (rt 1)", host_xpd_cpu, host_xpd_rt);
+	CK(!strcmp(host_xpd_line, "xnu: xnu-xpd on cpu 7 rt 1"), "the xnu-xpd CPU log line is \"%s\"", host_xpd_line);
+	return bad;
+}
+static int c_xpd_host_cpu8(void)
+{
+	xpd_image();
+	host_cpus = 8; host_claimed = 3; cpus = 3;
+	sym("_linux64_cpu_entry", TARGET);
+	xpd_image_done();
+	return insmod(0, xpd_host_cpu8_loaded);
+}
+static int xpd_host_cpu_all_loaded(void)
+{
+	int bad = 0;
+
+	CK(host_xpd_cpu == 2 && host_xpd_rt == 0 && host_xpd_fallback == 1,
+	    "xnu-xpd is on CPU %d (rt %d, fallback %d), not CPU 2 (rt 0, fallback 1)", host_xpd_cpu, host_xpd_rt, host_xpd_fallback);
+	return bad;
+}
+static int c_xpd_host_cpu_all(void)
+{
+	xpd_image();
+	host_cpus = 3; host_claimed = 3; cpus = 3;
+	sym("_linux64_cpu_entry", TARGET);
+	xpd_image_done();
+	return insmod(0, xpd_host_cpu_all_loaded);
+}
+static int c_xpd_too_many_cpus(void)
+{
+	int bad;
+
+	xpd_image();
+	xpd_image_done();
+	xpd_cpus_inflate = 1;
+	bad = insmod(-22, 0);
+	CK(cpus == 4, "with three XPD rings the refusal case used %d CPUs, not 4", cpus);
+	CK(!strcmp(last_log, "xnu: XPD tracing refuses more CPUs than its rings"), "the four-CPU refusal's last log line is \"%s\"", last_log);
+	return bad;
+}
+
+/* r1's worst measured drain-interval bursts, spread over 10 us steps as the research model spreads records whose exact
+ * times a drop hid: cpu0 6721, cpu1 5918 and cpu2 4650 attempts in 3.5 ms. The drain thread really runs; its sleep is
+ * the test's clocked release point, so there are no wall-clock sleeps or timing assumptions. */
+#define XPD_BURST_US 3500u
+#define XPD_BURST_STEP_US 10u
+#define XPD_BURST_STEPS (XPD_BURST_US / XPD_BURST_STEP_US)
+static void xpd_burst_in_run(void)
+{
+	static const unsigned int total[LINUX64_XPD_RINGS] = { 6721, 5918, 4650 };
+	unsigned char *rings = (unsigned char *)macho_sym(&img, "_linux64_xpd");
+	struct host_thread *th = (struct host_thread *)xpd_thread;
+	unsigned int min_us = 0, max_us = 0, fed[LINUX64_XPD_RINGS] = { 0 };
+	unsigned long period_us, passes = 0, seq = 1;
+	xpd_u64 dropped[LINUX64_XPD_RINGS] = { 0 }, all_dropped = 0;
+	int kind = 0, awake, bad = 0;
+
+	CK(rings && th && th != (struct host_thread *)&held, "the XPD burst case has no rings or no running drain thread");
+	if (!rings || !th || th == (struct host_thread *)&held) { run_bad = 1; return; }
+	awake = xpd_wait_sleep(th, seq, &min_us, &max_us, &kind);
+	CK(awake, "the XPD drain thread exited before its first sleep");
+	if (!awake) { run_bad = 1; return; }
+	period_us = kind == XPD_SLEEP_US ? max_us : 3500;	/* fki_msleep(1): the measured jiffy-rounded cadence */
+	__atomic_store_n(&host_counter, 0, __ATOMIC_RELAXED);
+	for (unsigned int step = 1; step <= XPD_BURST_STEPS; step++) {
+		unsigned long t_us = step * XPD_BURST_STEP_US;
+
+		__atomic_store_n(&host_counter, (fki_u64)t_us * 1000, __ATOMIC_RELAXED);
+		for (unsigned int c = 0; c < LINUX64_XPD_RINGS; c++) {
+			struct xpd_hdr *h = (struct xpd_hdr *)(rings + (u64_t)c * LINUX64_XPD_RING_BYTES);
+			unsigned int want = (unsigned int)((xpd_u64)total[c] * step / XPD_BURST_STEPS);
+
+			while (fed[c] < want) {
+				fed[c]++;
+				xpd_host_emit(h, XPD_K_LOCK_ACQ, 0x1000 + c, step, 0);
+			}
+		}
+		if (t_us % period_us)
+			continue;
+		xpd_release_sleep();
+		passes++;
+		seq++;
+		awake = xpd_wait_sleep(th, seq, &min_us, &max_us, &kind);
+		CK(awake, "the XPD drain thread exited after drain pass %lu", passes);
+		if (!awake)
+			break;
+	}
+	for (unsigned int c = 0; c < LINUX64_XPD_RINGS; c++) {
+		struct xpd_hdr *h = (struct xpd_hdr *)(rings + (u64_t)c * LINUX64_XPD_RING_BYTES);
+
+		dropped[c] = READ_ONCE(h->dropped);
+		all_dropped += dropped[c];
+		CK(fed[c] == total[c], "cpu%u was fed %u attempts, not the measured %u", c, fed[c], total[c]);
+		CK(READ_ONCE(h->tail) == READ_ONCE(h->head), "cpu%u drain tail %llu is behind head %llu after the last pass",
+		    c, X(READ_ONCE(h->tail)), X(READ_ONCE(h->head)));
+	}
+	CK(passes == XPD_BURST_US / period_us, "%lu drain passes in %u us at a %lu us cadence, not %lu",
+	    passes, XPD_BURST_US, period_us, XPD_BURST_US / period_us);
+	CK(kind == XPD_SLEEP_US && min_us == 400 && max_us == 500,
+	    "the XPD drain uses %s, not fki_usleep(400, 500)",
+	    kind == XPD_SLEEP_MS ? "fki_msleep(1) (the measured 3.5 ms jiffy cadence)" : "an unexpected microsecond sleep");
+	CK(all_dropped == 0, "the measured burst at a %lu us drain cadence dropped %llu records (cpu0..2 %llu, %llu, %llu), not 0",
+	    period_us, X(all_dropped), X(dropped[0]), X(dropped[1]), X(dropped[2]));
+	run_bad = bad;
+}
+static int xpd_burst_after(void) { return run_bad; }
+static int c_xpd_burst_drain_cadence(void)
+{
+	xpd_image();
+	cpus = 3;
+	host_hz = 1000000000;
+	host_counter_step = 0;
+	host_files = 1;
+	host_xpd_run = 1;
+	sym("_linux64_cpu_entry", TARGET);
+	xpd_image_done();
+	in_run = xpd_burst_in_run;
+	return insmod(0, xpd_burst_after);
+}
+static int c_xpd_map_nonzero(void)
+{
+	xpd_image_backed(xpd_image());
+	file[4 * PG] = 1;
+	return insmod(-22, 0);
+}
+static int c_xpd_ring_nonzero(void)
+{
+	xpd_image_backed(xpd_image());
+	file[4 * PG + LINUX64_CPU_SLOTS] = 1;
+	return insmod(-22, 0);
+}
+static struct xpd_hdr *xpd_guard_ring;
+static unsigned char *xpd_guard;
+static void xpd_guard_in_run(void)
+{
+	unsigned char *rings = (unsigned char *)macho_sym(&img, "_linux64_xpd");
+	unsigned char *map = (unsigned char *)macho_sym(&img, "_linux64_xpd_map");
+	struct xpd_hdr *h = (struct xpd_hdr *)rings;
+	xpd_u64 idx = ((xpd_u64)LINUX64_XPD_RINGS * LINUX64_XPD_RING_BYTES - XPD_HDR) / XPD_REC;
+	xpd_u64 base = 0x4000000000000000ULL;
+	int bad = 0;
+
+	CK(rings && map, "the XPD guard case is missing a ring or map symbol");
+	if (!rings || !map) { run_bad = 1; return; }
+	memset(map, 0, LINUX64_CPU_SLOTS);
+	xpd_guard = rings + (u64_t)LINUX64_XPD_RINGS * LINUX64_XPD_RING_BYTES;
+	memset(xpd_guard, 0xa5, 64);
+	h->nrec = 0x40000000;
+	h->tail = base + idx - 2;
+	h->head = base + idx;
+	for (unsigned i = 0; i < LINUX64_XPD_RING_NREC; i++)
+		xnu_xpd(XPD_K_RELAX, 0, 0);
+	CK(h->head == base + idx + LINUX64_XPD_RING_NREC - 2, "%u XPD emits advanced head to %llx, not %llx",
+	    LINUX64_XPD_RING_NREC, (unsigned long long)h->head, (unsigned long long)(base + idx + LINUX64_XPD_RING_NREC - 2));
+	xpd_guard_ring = h;
+	run_bad = bad;
+}
+static int xpd_guard_loaded(void)
+{
+	struct xpd_logw w = { 0 };
+	unsigned bad_geometry = 0, gi;
+	int bad = 0;
+
+	CK(xpd_guard_ring && xpd_guard, "the XPD guard case did not run before the halt");
+	if (!xpd_guard_ring || !xpd_guard) return 1;
+	w.file = &w;
+	w.size = 1 << 20;
+	w.status = XPDL_ST_RUNNING;
+	xpd_drain_slot(&w, xpd_guard_ring, 0, 0, 1, XPDL_BLK, host_hz, &bad_geometry);
+	CK(xpd_guard_ring->tail == xpd_guard_ring->head, "the bounded XPD drain left tail %llu at head %llu",
+	    (unsigned long long)xpd_guard_ring->tail, (unsigned long long)xpd_guard_ring->head);
+	for (gi = 0; gi < 64 && xpd_guard[gi] == 0xa5; gi++) ;
+	CK(gi == 64, "XPD guard byte %u is %#x, not 0xa5", gi, gi < 64 ? xpd_guard[gi] : 0);
+	return bad | run_bad;
+}
+static int c_xpd_guarded_ring_end(void)
+{
+	xpd_image();
+	xpd_image_done();
+	in_run = xpd_guard_in_run;
+	return insmod(0, xpd_guard_loaded);
+}
+
+static struct xpd_hdr *xpd_hcall_ring;
+static xpd_u64 xpd_hcall_start, xpd_hcall_dropped0, xpd_hcall_flush_tc, xpd_hcall_lone_tc;
+static void xpd_hcall_storm_in_run(void)
+{
+	unsigned char *rings = (unsigned char *)macho_sym(&img, "_linux64_xpd");
+	struct xpd_hdr *h = (struct xpd_hdr *)rings;
+	const xpd_u64 t0 = 1000000000;
+	int bad = 0, net_bad = 0, disk_bad = 0, flush_bad = 0, lone_bad = 0;
+
+	CK(rings, "the XPD host-call storm case is missing its ring symbol");
+	if (!rings) { run_bad = 1; return; }
+	CK(this_slot() == 0, "the XPD host-call storm runs on slot %u, not 0", this_slot());
+	CK(xpd_ring_of_slot[0] == 1, "XPD slot 0 uses ring %u, not ring 0", xpd_ring_of_slot[0] ? xpd_ring_of_slot[0] - 1 : 0);
+	if (this_slot() != 0 || xpd_ring_of_slot[0] != 1) { run_bad = 1; return; }
+	h->tail = h->head;
+	xpd_hcall_start = h->head;
+	xpd_hcall_dropped0 = h->dropped;
+	for (unsigned i = 0; i < 1600; i++) {
+		xpd_u64 t = t0 + (xpd_u64)i * 4500000 / 1600;
+
+		__atomic_store_n(&host_counter, t, __ATOMIC_RELAXED);
+		if (xnu_hook(LINUX64_CALL_NET_RECV, 0, 0)) net_bad++;
+		if ((i & 7) == 7) {
+			__atomic_store_n(&host_counter, t + 1, __ATOMIC_RELAXED);
+			if (xnu_hook(LINUX64_CALL_DISK_RW_PHYS, 0, 0)) disk_bad++;
+		}
+	}
+	xpd_hcall_flush_tc = t0 + 4500000 + 1000000;
+	__atomic_store_n(&host_counter, xpd_hcall_flush_tc, __ATOMIC_RELAXED);
+	if (xnu_hook(LINUX64_CALL_NET_RECV, 0, 0)) flush_bad++;
+	xpd_hcall_lone_tc = xpd_hcall_flush_tc + 1000000;
+	__atomic_store_n(&host_counter, xpd_hcall_lone_tc, __ATOMIC_RELAXED);
+	if (xnu_hook(LINUX64_CALL_NET_RECV, 0, 0)) lone_bad++;
+	CK(net_bad == 0, "%d of 1600 storm NET_RECV calls did not return 0", net_bad);
+	CK(disk_bad == 0, "%d of 200 DISK_RW_PHYS calls did not return 0", disk_bad);
+	CK(flush_bad == 0, "the flush NET_RECV call did not return 0");
+	CK(lone_bad == 0, "the lone NET_RECV call did not return 0");
+	xpd_hcall_ring = h;
+	run_bad = bad;
+}
+static int xpd_hcall_storm_after(void)
+{
+	struct xpd_hdr *h = xpd_hcall_ring;
+	xpd_u64 end, storm_a1 = 0, flush_a1 = 0, lone_a1 = 0, last_net_tc = 0, last_net_a1 = 1;
+	xpd_u64 prev_storm_tc = 0, max_storm_gap = 0;
+	unsigned disk_in = 0, disk_out = 0, net_in = 0, net_out = 0, halt_in = 0, other_kind = 0, other_call = 0;
+	unsigned disk_pair_bad = 0, net_pair_bad = 0, out_a1_bad = 0, disk_a1_bad = 0, storm_gap_bad = 0;
+	unsigned storm_in = 0, flush_in = 0, lone_in = 0, first_other_kind = 0;
+	xpd_u64 first_other = 0;
+	int bad = 0;
+
+	CK(h, "the XPD host-call storm case did not run before the halt");
+	if (!h) return 1;
+	end = READ_ONCE(h->head);
+	CK(h->dropped - xpd_hcall_dropped0 == 0,
+	    "the host-call storm dropped %llu records (start %llu, head %llu, %llu records), not 0",
+	    X(h->dropped - xpd_hcall_dropped0), X(xpd_hcall_start), X(end), X(end - xpd_hcall_start));
+	for (xpd_u64 i = xpd_hcall_start; i < end; i++) {
+		struct xpd_rec *r = xpd_host_rec(h, i);
+		struct xpd_rec *out = i + 1 < end ? xpd_host_rec(h, i + 1) : 0;
+
+		if (r->kind != XPD_K_HCALL_IN && r->kind != XPD_K_HCALL_OUT) {
+			if (!other_kind) { first_other = i; first_other_kind = r->kind; }
+			other_kind++;
+			continue;
+		}
+		if (r->kind == XPD_K_HCALL_OUT) {
+			if (r->a1) out_a1_bad++;
+			if (r->a0 == LINUX64_CALL_DISK_RW_PHYS) disk_out++;
+			else if (r->a0 == LINUX64_CALL_NET_RECV) net_out++;
+			continue;
+		}
+		if (r->a0 == LINUX64_CALL_DISK_RW_PHYS) {
+			disk_in++;
+			if (r->a1) disk_a1_bad++;
+			if (!out || out->kind != XPD_K_HCALL_OUT || out->a0 != r->a0) disk_pair_bad++;
+		} else if (r->a0 == LINUX64_CALL_NET_RECV) {
+			net_in++;
+			last_net_tc = r->tc;
+			last_net_a1 = r->a1;
+			if (!out || out->kind != XPD_K_HCALL_OUT || out->a0 != LINUX64_CALL_NET_RECV) net_pair_bad++;
+			if (r->tc < xpd_hcall_flush_tc) {
+				if (prev_storm_tc) {
+					xpd_u64 gap = r->tc - prev_storm_tc;
+					if (gap > max_storm_gap) max_storm_gap = gap;
+					if (gap > 500000 + 2813) storm_gap_bad++;
+				}
+				prev_storm_tc = r->tc;
+				storm_in++;
+				storm_a1 += r->a1;
+			} else if (r->tc == xpd_hcall_flush_tc) {
+				flush_in++;
+				flush_a1 = r->a1;
+			} else if (r->tc == xpd_hcall_lone_tc) {
+				lone_in++;
+				lone_a1 = r->a1;
+			}
+		} else {
+			other_call++;
+			if (r->a0 == LINUX64_CALL_HALT) halt_in++;
+		}
+	}
+	CK(other_kind == 0, "%u records in the host-call storm span are not HCALL_IN or HCALL_OUT (first kind %u at record %llu)",
+	    other_kind, first_other_kind, X(first_other));
+	CK(disk_in == 200 && disk_out == 200, "DISK_RW_PHYS has %u IN and %u OUT records, not 200 and 200", disk_in, disk_out);
+	CK(disk_pair_bad == 0, "%u DISK_RW_PHYS IN records are not immediately followed by their OUT", disk_pair_bad);
+	CK(disk_a1_bad == 0, "%u DISK_RW_PHYS IN records have a non-zero a1", disk_a1_bad);
+	CK(net_in == net_out, "NET_RECV has %u IN and %u OUT records", net_in, net_out);
+	CK(net_pair_bad == 0, "%u NET_RECV IN records are not immediately followed by their OUT", net_pair_bad);
+	CK(out_a1_bad == 0, "%u HCALL_OUT records have a non-zero a1", out_a1_bad);
+	CK(storm_in <= 4500 / 500 + 1, "%u storm NET_RECV IN records in 4.5 ms, more than one per 500 us plus the first", storm_in);
+	CK(storm_gap_bad == 0, "%u storm NET_RECV IN gaps are over 502813 ns (largest %llu)", storm_gap_bad, X(max_storm_gap));
+	CK(flush_in == 1, "%u flush NET_RECV IN records, not 1", flush_in);
+	CK(lone_in == 1, "%u lone NET_RECV IN records, not 1", lone_in);
+	CK(storm_a1 + flush_a1 + storm_in == 1600,
+	    "storm accounting: %llu suppressed before storm INs + flush a1 %llu + %u storm INs is %llu, not 1600",
+	    X(storm_a1), X(flush_a1), storm_in, X(storm_a1 + flush_a1 + storm_in));
+	CK(lone_a1 == 0, "the lone NET_RECV IN has a1 %llu, not 0", X(lone_a1));
+	CK(last_net_tc == xpd_hcall_lone_tc && last_net_a1 == 0,
+	    "the last NET_RECV IN is at tc %llu with a1 %llu, not the lone call at tc %llu with a1 0",
+	    X(last_net_tc), X(last_net_a1), X(xpd_hcall_lone_tc));
+	CK(other_call == halt_in, "%u IN records of calls other than NET_RECV, DISK_RW_PHYS and HALT", other_call - halt_in);
+	return bad | run_bad;
+}
+static int c_xpd_hcall_storm(void)
+{
+	xpd_image();
+	host_hz = 1000000000;
+	host_counter_step = 0;
+	xpd_image_done();
+	in_run = xpd_hcall_storm_in_run;
+	return insmod(0, xpd_hcall_storm_after);
+}
+static int c_empty_ttbr0_unregisters_fault(void)
+{
+	int bad;
+
+	small(); host_page_shift = 14;
+	sym("_linux64_kernel_fault", TARGET); firmware[0].size = st->stroff + st->strsize;
+	bad = insmod(-12, 0);	/* the host's contiguous allocation always fails here */
+	return bad | fault_unregistered();
+}
+
+/* STARTs that find the flush already wanted do not wake its thread again */
+static void disk_sync_wake_once_in_run(void)
+{
+	unsigned long t = 0, t1;
+	long long r;
+	int bad = 0, problem, w0;
+
+	host_sync_hold = 1;
+	t1 = start_sync();
+	CK(t1 == 1, "the wake coalescing flush's first ticket is %lu, not 1", t1);
+	CK(wait_count(&host_syncs, 1), "the first fsync did not begin");
+	w0 = __atomic_load_n(&host_wakes, __ATOMIC_RELAXED);
+	for (int i = 0; i < 50; i++) t = start_sync();
+	CK(t == 51, "the fiftieth START's ticket is %lu, not 51", t);
+	CK(host_wakes - w0 == 1, "%d wakes for 50 STARTs made while the flush thread was busy, not 1", host_wakes - w0);
+	release_sync(1);
+	release_sync(2);
+	r = poll_until(t, 2, &problem);
+	bad |= poll_ck(t, problem, 2);
+	CK(r == 0, "POLL of the fiftieth START is %lld, not 0", r);
+	run_bad = bad;
+}
+static int disk_sync_wake_once_after(void)
+{
+	int bad = run_bad;
+
+	CK(host_syncs == 2, "the wake coalescing flush: %d fsyncs, not 2", host_syncs);
+	return bad;
+}
+static int c_disk_sync_wake_once(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_sync_wake_once_in_run;
+	return insmod(0, disk_sync_wake_once_after);
+}
+
+/* the worker's snapshot is taken only after the wake flag is cleared: a START meanwhile gets the next fsync */
+static void disk_sync_snapshot_in_run(void)
+{
+	unsigned long t1, t2;
+	int bad = 0, p0;
+
+	host_sync_ms = 1;
+	hold_arm(&dk_sync_asked);
+	t1 = start_sync();
+	CK(t1 == 1, "the snapshot flush's first ticket is %lu, not 1", t1);
+	CK(wait_held(), "the flush thread did not reach its snapshot");
+	t2 = start_sync();
+	CK(t2 == 2, "the START during the snapshot's ticket is %lu, not 2", t2);
+	p0 = __atomic_load_n(&host_worker_parked, __ATOMIC_SEQ_CST);
+	hold_release();
+	CK(wait_count(&host_worker_parked, p0 + 1), "the flush thread did not park again after its snapshot");
+	CK(poll_sync(t2) == 0, "a START during the flush thread's snapshot was lost: ticket %lu still %lld with the thread asleep", t2, poll_sync(t2));
+	run_bad = bad;
+}
+static int disk_sync_snapshot_after(void)
+{
+	int bad = run_bad;
+
+	CK(host_syncs == 2, "the snapshot flush: %d fsyncs, not 2", host_syncs);
+	return bad;
+}
+static int c_disk_sync_snapshot(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_sync_snapshot_in_run;
+	return insmod(0, disk_sync_snapshot_after);
+}
+
+/* the error of a failed fsync is visible before the fsync's ticket can finish */
+static void disk_sync_error_first_in_run(void)
+{
+	unsigned long t;
+	int bad = 0;
+
+	host_sync = -5;
+	hold_arm(&dk_sync_done);
+	t = start_sync();
+	CK(t == 1, "the error-publication flush's ticket is %lu, not 1", t);
+	CK(wait_held(), "the flush thread did not finish its fsync");
+	CK(poll_sync(t) == -5, "POLL saw the flush done before its error: %lld", poll_sync(t));
+	hold_release();
+	run_bad = bad;
+}
+static int disk_sync_error_first_after(void)
+{
+	int bad = run_bad;
+
+	CK(host_syncs == 1, "the error-publication flush: %d fsyncs, not 1", host_syncs);
+	return bad;
+}
+static int c_disk_sync_error_first(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_sync_error_first_in_run;
+	return insmod(0, disk_sync_error_first_after);
+}
+
+/* STARTs made while one fsync runs are all for the next one: the running fsync answers none of them */
+static void disk_sync_shared_in_run(void)
+{
+	unsigned long t1, t2, t3;
+	long long r;
+	int bad = 0, problem;
+
+	host_sync_hold = 1;
+	t1 = start_sync();
+	CK(wait_count(&host_syncs, 1), "the first fsync did not begin");
+	t2 = start_sync(); t3 = start_sync();
+	CK(t1 == 1 && t2 == 2 && t3 == 3, "the three tickets are %lu, %lu, %lu, not 1, 2, 3", t1, t2, t3);
+	CK(poll_sync(t1) == 1 && poll_sync(t2) == 1 && poll_sync(t3) == 1, "a ticket whose fsync has not finished is not 1");
+	CK(poll_sync(0) == -22 && poll_sync(4) == -22, "POLL of a ticket the host did not give is not -EINVAL");
+	release_sync(1);
+	r = poll_until(t1, 1, &problem);
+	bad |= poll_ck(t1, problem, 1);
+	CK(r == 0, "POLL of the first ticket is %lld, not 0", r);
+	CK(poll_sync(t2) == 1 && poll_sync(t3) == 1, "the running fsync answered a START made while it ran");
+	CK(wait_count(&host_syncs, 2), "the second fsync did not begin");
+	CK(poll_sync(t2) == 1 && poll_sync(t3) == 1, "the held second fsync answered a ticket early");
+	release_sync(2);
+	r = poll_until(t2, 2, &problem);
+	bad |= poll_ck(t2, problem, 2);
+	CK(r == 0, "POLL of the second ticket is %lld, not 0", r);
+	r = poll_until(t3, 2, &problem);
+	bad |= poll_ck(t3, problem, 2);
+	CK(r == 0, "POLL of the third ticket is %lld, not 0", r);
+	run_bad = bad;
+}
+static int disk_sync_shared_after(void)
+{
+	int bad = run_bad;
+
+	CK(host_syncs == 2, "three flushes with two during the first: %d fsyncs, not 2", host_syncs);
+	return bad;
+}
+static int c_disk_sync_shared(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_sync_shared_in_run;
+	return insmod(0, disk_sync_shared_after);
+}
+
+/* four threads as XNU's CPUs: tickets are distinct, each answered by an fsync begun after its START */
+struct cpu_flush { int bad, created; unsigned long ticket[50]; };
+static void *cpu_flush(void *p)
+{
+	struct cpu_flush *a = p;
+
+	for (int i = 0; i < 50; i++) {
+		int begun = __atomic_load_n(&host_syncs, __ATOMIC_SEQ_CST), problem;
+		unsigned long t = start_sync();
+		long long r = poll_until(t, begun + 1, &problem);
+
+		a->ticket[i] = t;
+		if (problem || r) a->bad++;
+	}
+	return 0;
+}
+static void disk_sync_cpus_in_run(void)
+{
+	struct cpu_flush a[4];
+	pthread_t th[4];
+	int bad = 0, seen[201] = { 0 }, range = 0, repeated = 0, distinct = 0;
+
+	host_sync_ms = 1;
+	memset(a, 0, sizeof(a));
+	for (int i = 0; i < 4; i++) {
+		if (!pthread_create(&th[i], 0, cpu_flush, &a[i])) a[i].created = 1;
+		else CK(0, "could not make CPU flusher %d", i);
+	}
+	for (int i = 0; i < 4; i++)
+		if (a[i].created) pthread_join(th[i], 0);
+	for (int i = 0; i < 4; i++)
+		CK(!a[i].bad, "CPU flusher %d had %d bad rounds", i, a[i].bad);
+	for (int i = 0; i < 4; i++)
+		for (int j = 0; j < 50; j++) {
+			unsigned long t = a[i].ticket[j];
+
+			if (t < 1 || t > 200) { range++; continue; }
+			seen[t]++;
+		}
+	for (int i = 1; i <= 200; i++) {
+		if (seen[i] == 1) distinct++;
+		else if (seen[i] > 1) repeated++;
+	}
+	CK(!range && distinct == 200 && !repeated, "the tickets are not exactly 1..200 each once (%d out of range, %d distinct, %d repeated)",
+	    range, distinct, repeated);
+	run_bad = bad;
+}
+static int disk_sync_cpus_after(void)
+{
+	int bad = run_bad;
+
+	CK(host_syncs >= 1 && host_syncs <= 200, "%d fsyncs for 200 tickets, not between 1 and 200", host_syncs);
+	return bad;
+}
+static int c_disk_sync_cpus(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_sync_cpus_in_run;
+	return insmod(0, disk_sync_cpus_after);
+}
+
+/* without a disk there is no flush thread; START's ticket is 0 and POLL is -ENXIO */
+static void disk_sync_start_none_in_run(void)
+{
+	u64_t t = 77;
+	int bad = 0;
+
+	xnu_call(LINUX64_CALL_DISK_SYNC_START, (unsigned long)&t, 0);
+	CK(t == 0, "START without a disk left ticket %llu, not 0", X(t));
+	CK(poll_sync(0) == -6 && poll_sync(1) == -6, "POLL without a disk is not -ENXIO");
+	CK(host_syncs == 0, "%d fsyncs without a disk", host_syncs);
+	CK(host_workers == 0, "%d flush threads without a disk", host_workers);
+	run_bad = bad;
+}
+static int disk_sync_start_none_after(void) { return run_bad; }
+static int c_disk_sync_start_none(void)
+{
+	small(); in_run = disk_sync_start_none_in_run;
+	return insmod(0, disk_sync_start_none_after);
+}
+
+/* ending the run waits for the flush's thread, so its file is not closed under a running fsync */
+static void disk_sync_unload_in_run(void)
+{
+	unsigned long t;
+	int bad = 0;
+
+	host_sync_ms = 300;
+	t = start_sync();
+	CK(t == 1, "the flush's ticket is %lu, not 1", t);
+	CK(wait_count(&host_syncs, 1), "the slow fsync did not begin");
+	run_bad = bad;
+}
+static int disk_sync_unload_after(void) { return run_bad; }
+static int c_disk_sync_unload(void)
+{
+	int bad;
+
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_sync_unload_in_run;
+	bad = insmod(0, disk_sync_unload_after);
+	CK(host_syncs == 1, "the unload flush: %d fsyncs begun, not 1", host_syncs);
+	CK(host_syncs_done == 1, "the unload flush: %d fsyncs done, not 1", host_syncs_done);
+	CK(!host_closed_syncing, "the disk was closed with its fsync still running");
+	return bad;
+}
 
 /* input_in: whole records appended since the load, then 0 while none wait, a read error as it is (the next read starts
  * where it would have); without it, -ENODEV */
@@ -1007,7 +2408,7 @@ static long input_read(void *buf, unsigned long len)
 {
 	struct linux64_buf_req q = { .buf = buf, .len = len, .result = 1 };
 
-	xnu_hook_body(LINUX64_CALL_INPUT_READ, (unsigned long)&q, 0);
+	xnu_call(LINUX64_CALL_INPUT_READ, (unsigned long)&q, 0);
 	return (long)q.result;
 }
 static int input_events(void)
@@ -1058,7 +2459,7 @@ static long chan_op(unsigned int chan, unsigned int op, void *buf, unsigned long
 {
 	struct linux64_chan_req q = { .chan = chan, .op = op, .buf = buf, .len = len, .result = 1 };
 
-	xnu_hook_body(LINUX64_CALL_CHAN, (unsigned long)&q, 0);
+	xnu_call(LINUX64_CALL_CHAN, (unsigned long)&q, 0);
 	if (state) *state = q;
 	return (long)q.result;
 }
@@ -1066,7 +2467,7 @@ static long console_read(void *buf, unsigned long len)
 {
 	struct linux64_buf_req q = { .buf = buf, .len = len, .result = 1 };
 
-	xnu_hook_body(LINUX64_CALL_CONSOLE_READ, (unsigned long)&q, 0);
+	xnu_call(LINUX64_CALL_CONSOLE_READ, (unsigned long)&q, 0);
 	return (long)q.result;
 }
 static int console_typed(void)
@@ -1174,7 +2575,6 @@ static int c_chan(void)
  * channels XNU has open, in its linux64_host_events, with that CPU's linux64_ipi_pending word, after whatever call it
  * was. Nothing is written where there is no event, or none of XNU's. The run over, XNU's channels are closed.
  */
-static int run_bad;
 static void events_in_run(void)
 {
 	volatile unsigned int *events = (void *)(region.va + EVENTS), *pending = (void *)(region.va + PENDING);
@@ -1264,6 +2664,17 @@ static int c_no_hook(void)
 static int c_abi(void)
 {
 	small(); *(u32_t *)(file + PG + 0x100) = LINUX64_ABI_VERSION + 1;
+	return insmod(-22, 0) || strncmp(last_log, "xnu: LINUX64_ABI_VERSION expected by host", 41) != 0;
+}
+_Static_assert(LINUX64_ABI_VERSION == 13, "linux64_abi.h's ABI is 13");
+static int c_abi_12(void)
+{
+	small(); *(u32_t *)(file + PG + 0x100) = 12;
+	return insmod(-22, 0) || strncmp(last_log, "xnu: LINUX64_ABI_VERSION expected by host", 41) != 0;
+}
+static int c_abi_9(void)
+{
+	small(); *(u32_t *)(file + PG + 0x100) = 9;
 	return insmod(-22, 0) || strncmp(last_log, "xnu: LINUX64_ABI_VERSION expected by host", 41) != 0;
 }
 
@@ -1387,6 +2798,38 @@ static int c_mode3_ask_el0(void) { return mode3(1, 4096, -12, M3_HEAD + (4096ULL
 static int c_mode3_56g(void) { return mode3(0, 56 << 10, -22, 0) || said_ram(); }
 static int c_mode3_56g_el0(void) { return mode3(1, 56 << 10, -22, 0) || said_ram(); }
 static int c_mode3_55g(void) { return mode3(0, 55 << 10, -12, M3_HEAD + (55ULL << 30)); }
+static int said(const char *what)	/* the last log line has these words */
+{
+	if (!strstr(last_log, what)) { printf("test: the last log line is \"%s\", not \"%s\"\n", last_log, what); return 1; }
+	return 0;
+}
+/* the guest slot: attached before XNU's memory is asked for, detached when the load fails after it */
+static int slot_case(int slot, int n, const int *list, int err, u64_t ask)
+{
+	xnu_gslot = slot; cpus = n; cpu_list_n = list ? n : 0;
+	for (int i = 0; list && i < n; i++) cpu_list[i] = list[i];
+	if (mode3(0, 4096, err, ask)) return 1;
+	if (err == -22) return attached.held != 0 || attached.n != 0 ? (printf("test: a refused slot was attached\n"), 1) : 0;
+	if (attached.held || attached.slot != slot || attached.n != n || attached.cpu0 != (list ? list[0] : -1) ||
+	    attached.lo != XNU_VA_LO || attached.hi != XNU_VA_HI) {
+		printf("test: slot %d attached as %d (held %d) on %d CPUs from %d, [%#lx, %#lx)\n", slot, attached.slot, attached.held,
+		       attached.n, attached.cpu0, attached.lo, attached.hi);
+		return 1;
+	}
+	return 0;
+}
+static int c_slot0(void) { return slot_case(0, 3, 0, -12, M3_HEAD + (4096ULL << 20)); }
+static int c_slot1(void)
+{
+	static const int list[] = { 5, 6 };
+
+	if (slot_case(1, 2, list, -12, M3_HEAD + (4096ULL << 20))) return 1;
+	if (strncmp(last_log, "g1 xnu: ", 8)) { printf("test: slot 1's last line is \"%s\", not g1's\n", last_log); return 1; }
+	return 0;
+}
+static int c_slot_nolist(void) { return slot_case(2, 2, 0, -22, 0) || said("a slot other than 0 runs on the CPUs in cpu_list"); }
+static int c_slot_list_short(void) { static const int list[] = { 5, 6 }; xnu_gslot = 1; cpus = 3; cpu_list_n = 2;
+	cpu_list[0] = list[0]; cpu_list[1] = list[1]; return mode3(0, 4096, -22, 0) || said("cpu_list names one Linux CPU for each of cpus"); }
 
 /* ---- a kernel collection: its entries, its symbols, where it is placed, and what an EL0 host patches in it ---- */
 
@@ -1607,6 +3050,8 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "no image: refused, the RAM disk and the trust cache given back", c_no_image },
 	{ "a kernel without linux64_hook is refused", c_no_hook },
 	{ "a kernel built for another linux64_abi.h is refused, and said", c_abi },
+	{ "a kernel built for ABI 12 (eight 512-record XPD rings) is refused", c_abi_12 },
+	{ "a kernel built for ABI 9 (one blocking flush call only) is refused", c_abi_9 },
 	{ "cpus=4 ecpus=0xa: four CPU nodes, the second and the fourth efficiency cores", c_cpus4 },
 	{ "cpus=0: one CPU", c_cpus0 },
 	{ "cpus=-3 ecpus=1: one CPU, an efficiency core", c_cpus_neg },
@@ -1632,6 +3077,37 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "hostdisk: rd=md0 and no RAMDisk", c_hostdisk },
 	{ "disk=: a flush is the host's fsync, -EIO from it as it is", c_disk_sync },
 	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
+	{ "cpus=2 of 4: the flush thread runs on CPU 2, the first XNU does not", c_disk_worker_cpu },
+	{ "monitor_cpu=99 outside the slot: the load succeeds, the flush thread on CPU 2 completes a flush", c_disk_worker_monitor_bad },
+	{ "monitor_cpu=-1: the flush thread still runs on CPU 2", c_disk_worker_monitor_none },
+	{ "cpus=4 of 4: the flush thread shares CPU 3, XNU's last", c_disk_worker_last_cpu },
+	{ "a slow host fsync (3 s): START returns at once, POLL says 1 until the fsync ends, then 0", c_disk_sync_slow },
+	{ "the fsync's -EIO through POLL as it is, kept for its ticket after a later fsync succeeds; sync_delay_ms before each fsync", c_disk_sync_eio },
+	{ "a START during a failing fsync gets its -EIO even when the next fsync succeeds; a START after the failure does not", c_disk_sync_eio_covered },
+	{ "sync_delay_ms of 2147483647 sleeps 60000 ms in steps of at most 100 ms", c_disk_sync_delay_clamped },
+	{ "a stop in the third sleep step ends the delay, the fsync still runs, and the unload is clean", c_disk_sync_delay_stop },
+	{ "when registering XNU's faults fails after the helpers start, the flush thread is joined and no fsync runs", c_fault_register_stops_workers },
+	{ "when the XPD CPU set shrinks after fault forwarding starts, the fault handler is unregistered", c_xpd_cpu_change_unregisters_fault },
+	{ "the XPD drain's table CRC32 equals the bitwise CRC32, empty through 16 KiB", c_xpd_crc32_table },
+	{ "XPD rings follow the CPU order and the slot map on sparse MPIDRs", c_xpd_map_sparse },
+	{ "G6 geometry: cpus=3 loads with XPD tracing on three 2048-record rings", c_xpd_g6_geometry },
+	{ "XPD, mode 3's claim of CPUs 0-2 on a 4-CPU host: the drain on CPU 3, at SCHED_FIFO, and said", c_xpd_host_cpu },
+	{ "XPD, mode 3's claim of CPUs 0-2 on an 8-CPU host: the drain on CPU 7, at SCHED_FIFO, and said", c_xpd_host_cpu8 },
+	{ "XPD, mode 3 claiming every one of 3 CPUs: the drain shares CPU 2, not at SCHED_FIFO", c_xpd_host_cpu_all },
+	{ "XPD tracing refuses more CPUs than the dense rings", c_xpd_too_many_cpus },
+	{ "the worst measured XPD burst has zero drops at the drain thread's cadence", c_xpd_burst_drain_cadence },
+	{ "XPD tracing refuses a non-zero slot map byte", c_xpd_map_nonzero },
+	{ "XPD tracing refuses a non-zero ring header", c_xpd_ring_nonzero },
+	{ "a corrupt XPD header cannot make host emits or the drain pass the dense rings", c_xpd_guarded_ring_end },
+	{ "fast host calls in a storm leave one XPD pair per 500 us, their suppressed count in a1", c_xpd_hcall_storm },
+	{ "when XNU's first TTBR0 cannot be allocated after fault forwarding starts, the fault handler is unregistered", c_empty_ttbr0_unregisters_fault },
+	{ "50 STARTs while the flush thread is busy wake it once, and one more fsync answers them all", c_disk_sync_wake_once },
+	{ "a START during the flush thread's ticket snapshot gets the next fsync, never lost with the thread asleep", c_disk_sync_snapshot },
+	{ "a failed fsync's error is visible before its ticket can finish", c_disk_sync_error_first },
+	{ "two STARTs during a running fsync: one more fsync for both, neither answered by the fsync that ran when they asked", c_disk_sync_shared },
+	{ "four CPUs flushing at once: every ticket distinct, each answered after an fsync that began after it", c_disk_sync_cpus },
+	{ "no disk=: START gives ticket 0, POLL -ENXIO, no fsync and no flush thread", c_disk_sync_start_none },
+	{ "the run ends during a slow fsync: the flush thread is waited for before the disk is closed", c_disk_sync_unload },
 	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
 	{ "no input_in: -ENODEV, so XnuInput stops polling", c_input_none },
 	{ "the console's input is what the host wrote to channel 0, which is not XNU's to open", c_console },
@@ -1651,6 +3127,10 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "ram_mb of 0, below 0 and above 65536 is refused", c_ram_bad },
 	{ "ram_mb of 55 GiB: memSize and dram-size say so", c_ram_55g },
 	{ "ram_mb of 56 GiB, where XNU's arm_vm_init panics, is refused, and said", c_ram_56g },
+	{ "mode 3, slot 0 (the single guest): attached on fki's CPUs over XNU's window, detached when the load fails", c_slot0 },
+	{ "slot=1 cpu_list=5,6: attached as slot 1 on those CPUs, its log lines \"g1 \" first", c_slot1 },
+	{ "a slot other than 0 without cpu_list is refused, and said", c_slot_nolist },
+	{ "a cpu_list shorter than cpus is refused, and said", c_slot_list_short },
 	{ "ram_mb 1 MiB below that, over it with the image and the boot data, as well", c_ram_56g_less },
 	{ "mode 3's boot data: the image in its window, memory at its own physical address", c_mode3_data },
 	{ "mode 3 asks the host for the image, the boot data's room and ram_mb", c_mode3_ask },

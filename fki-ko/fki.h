@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 /*
- * Foreign kernel interface (FKI), version 5.
+ * Foreign kernel interface (FKI), version 10.
  *
  * The only interface between Linux and a foreign-kernel module. It is
  * semantic and shaped like a hypervisor interface: plain integer types and
@@ -10,7 +10,7 @@
 #ifndef _LINUX_FKI_H
 #define _LINUX_FKI_H
 
-#define FKI_VERSION 5
+#define FKI_VERSION 10
 
 #ifndef __KERNEL__
 #include <stdint.h>
@@ -94,11 +94,39 @@ int fki_random_wait(void);
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
- * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. A foreign kernel may
- * own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
+ * The host's translation granule: 12 (4 KB) or 14 (16 KB). A table holds 1 << (shift - 3) descriptors; an L2 entry maps
+ * 1 << (2 * shift - 3) bytes (2 MiB, 32 MiB), an L1 entry 1 << (3 * shift - 6) (1 GiB, 64 GiB).
+ */
+unsigned fki_page_shift(void);
+/*
+ * The top foreign window: the L1 table (Linux's pud table) that the kernel half's top-level entry for va points to, with
+ * 4 KB and 16 KB granules alike (4-level kernel page tables; -EOPNOTSUPP otherwise). A foreign kernel may own L1 entries
+ * Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
  */
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa);
 void fki_window_set(unsigned long long *slot, fki_u64 desc);
+/*
+ * An L1 entry Linux shares with the foreign window (16 KB granule: one L1 entry spans 64 GiB, and Linux's fixmap and PCI
+ * I/O sit in the one the foreign kernel's image is linked in): the L2 table it points to (-ENOENT when the entry is not a
+ * table, -EBUSY while the foreign kernel's own L2 table has it).
+ */
+int fki_window_l2(unsigned long va, unsigned long long **l2_va, fki_u64 *l2_pa);
+/*
+ * One L2 entry of that table for va (the foreign kernel's bootstrap blocks), under Linux's kernel page-table lock, then a
+ * full TLB flush. Refuses (-EBUSY) an entry Linux has in use; desc 0 clears an entry this call installed.
+ */
+int fki_window_l2_set(unsigned long va, fki_u64 desc);
+/*
+ * Hand the shared L1 entry for va to the foreign kernel's own L2 table (new_l2_va, mapped by the caller; new_desc the L1
+ * descriptor pointing at it): its entries [lo, hi) are the foreign kernel's, every other entry Linux has in its table is
+ * copied into the new table first (which must have nothing else there). Refuses when Linux has anything in [lo, hi) but
+ * the bootstrap entries fki_window_l2_set installed; those are cleared from Linux's table once the new one is live.
+ * *old_desc: Linux's descriptor, for fki_window_l2_restore.
+ */
+int fki_window_l2_adopt(unsigned long va, unsigned long long *new_l2_va, fki_u64 new_desc, unsigned lo, unsigned hi,
+			fki_u64 *old_desc);
+/* Back to Linux's own L2 table: its entries outside [lo, hi) as they are now in cur_l2_va, [lo, hi) empty, then old_desc. */
+void fki_window_l2_restore(unsigned long va, unsigned long long *cur_l2_va, fki_u64 old_desc, unsigned lo, unsigned hi);
 /*
  * Host-managed foreign kernel memory and high-window mappings (FKI_CAP_HIGH_WINDOW):
  * fki_kmem_alloc allocates backing memory (no multi-GB physical contiguity required), maps it at high_va
@@ -169,16 +197,24 @@ int fki_cpu_mpidr(int cpu, fki_u64 *mpidr);
 void fki_kick_cpu(int cpu);
 /*
  * A helper kernel thread bound to one CPU: fn(arg) runs until it returns or fki_thread_stop() is called;
- * fn should loop on !fki_thread_should_stop() and sleep with fki_msleep().
+ * fn should loop on !fki_thread_should_stop() and sleep with fki_msleep() or fki_usleep().
  */
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name);
 void fki_thread_stop(void *thread);
+/*
+ * A helper kernel thread that never enters a foreign kernel (FKI 10): on the highest online Linux CPU no slot claimed
+ * (on the highest online CPU when every one is claimed, and said), at SCHED_FIFO's lowest priority when rt; *cpu_out is
+ * its CPU.
+ */
+void *fki_thread_start_host(int (*fn)(void *), void *arg, int rt, int *cpu_out, const char *name);
 int fki_thread_should_stop(void);
 /* In a helper thread: sleep until *flag is non-zero or the thread is told to stop; fki_thread_wake() wakes it (callable
  * with interrupts off, after setting the flag) */
 void fki_thread_wait(const volatile unsigned long *flag);
 void fki_thread_wake(void *thread);
 void fki_msleep(unsigned int ms);
+/* In a helper thread: an hrtimer sleep of min_us..max_us, idle time accounting included (FKI 9). */
+void fki_usleep(unsigned int min_us, unsigned int max_us);
 /*
  * Foreign kernel faults: a kernel-mode data or instruction abort whose address or faulting pc is in [lo, hi) is offered
  * to handler (far, esr, the faulting registers) before Linux's own handling; handler returns 0 when the exception should
@@ -204,13 +240,24 @@ fki_u64 fki_phys_peek(fki_u64 pa);
 void *fki_file_open(const char *path, int writable, fki_u64 *size);
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
 /*
+ * fki_file_rw straight into or out of kva, memory Linux maps (a foreign kernel's DRAM through Linux's linear map), with
+ * interrupts on and no bounce buffer: -EINVAL for an address Linux does not map that way.
+ */
+long fki_file_rw_direct(void *file, int write, void *kva, unsigned long len, fki_u64 off);
+/*
  * What was written to a host file to stable storage (vfs_fsync, data and metadata); from inside fki_enter(), as
- * fki_file_rw. 0 or a negative errno (an I/O error of an earlier write-back included).
+ * fki_file_rw (a host thread: fki_file_sync_task). 0 or a negative errno (an I/O error of an earlier write-back included).
  */
 long fki_file_sync(void *file);
 void fki_file_close(void *file);
 /* Write to a host file from ordinary Linux context (a host thread, not inside fki_enter()); bytes written or -errno. */
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off);
+/*
+ * fki_file_sync from ordinary Linux context (FKI 8): a host thread that may sleep, not inside fki_enter(). What was
+ * written to the file to stable storage (vfs_fsync, data and metadata); 0 or a negative errno (an I/O error of an
+ * earlier write-back included), -EBADF without a file.
+ */
+long fki_file_sync_task(void *file);
 /*
  * A host call (from inside fki_enter()): len bytes at req to the Linux service reading /dev/xnu-hostcall, its reply into
  * reply (at most max bytes). Returns the reply's length or a negative errno (-ETIMEDOUT: no service answered).
@@ -264,6 +311,54 @@ unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long 
  */
 #define FKI_EVENT_CHAN(n) (1U << (n))
 unsigned int fki_events(void);
+/*
+ * Guest slots (FKI 7): up to fki's slots= (at most FKI_SLOTS) foreign kernels at once, each on CPUs of its own. Every call
+ * above that is about one foreign kernel (its CPUs, its window, its faults, its memory, its link, its channels, its events)
+ * is slot 0's; the _s form below is the same call for a slot. A slot is attached before its foreign kernel touches any of
+ * that and detached after it is gone.
+ *
+ * fki_slot_attach claims n Linux CPUs for the slot (cpus: Linux CPU numbers; NULL for slot 0: the CPUs FKI 6 gives a
+ * foreign kernel, Linux's 0 .. n-1 or fki's cpu_list) and refuses one that is offline or another slot's; claimed CPUs
+ * cannot go offline. [lo, hi) is the foreign kernel's own kernel address range. Slot 0's window is in Linux's own kernel
+ * page tables, as in FKI 6. Every other slot runs on page tables of its own on its CPUs (TTBR1, from attach to detach):
+ * Linux's kernel mappings, the same tables below every entry that is not on the way to [lo, hi), and nothing of any
+ * other foreign kernel in [lo, hi). A mapping Linux adds later at the copied levels is copied in when it is first used
+ * there. 0, -EINVAL (bad slot, CPU or range), -EBUSY (the slot, or a CPU, taken), -ENOMEM, -EOPNOTSUPP (Linux unmaps
+ * its kernel in user mode, which reloads Linux's own tables: KPTI).
+ *
+ * Each slot has its own byte channels (/dev/xnu-g<slot>-chan<n>; slot 0's also /dev/xnu-chan<n>), its own link
+ * (xnu<slot>), its own host events, and its own part of the carve-out (carve_mb split in slots= equal parts).
+ */
+#define FKI_SLOTS 8
+int fki_slot_attach(unsigned int slot, const int *cpus, unsigned int n, unsigned long lo, unsigned long hi);
+void fki_slot_detach(unsigned int slot);
+int fki_num_cpus_s(unsigned int slot);
+int fki_bind_cpu_s(unsigned int slot, int cpu);
+int fki_cpu_mpidr_s(unsigned int slot, int cpu, fki_u64 *mpidr);
+void fki_kick_cpu_s(unsigned int slot, int cpu);
+void *fki_thread_start_s(unsigned int slot, int (*fn)(void *), void *arg, int cpu, const char *name);
+void fki_idle_until_s(unsigned int slot, fki_u64 counter_deadline, fki_u64 max_ns, const volatile unsigned int *wake);
+unsigned int fki_events_s(unsigned int slot);
+int fki_contig_alloc_s(unsigned int slot, unsigned long size, struct fki_region *r);	/* fki_contig_free takes either */
+int fki_window_l1_s(unsigned int slot, unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa);
+int fki_window_l2_s(unsigned int slot, unsigned long va, unsigned long long **l2_va, fki_u64 *l2_pa);
+int fki_window_l2_set_s(unsigned int slot, unsigned long va, fki_u64 desc);
+int fki_window_l2_adopt_s(unsigned int slot, unsigned long va, unsigned long long *new_l2_va, fki_u64 new_desc, unsigned lo,
+			  unsigned hi, fki_u64 *old_desc);
+void fki_window_l2_restore_s(unsigned int slot, unsigned long va, unsigned long long *cur_l2_va, fki_u64 old_desc, unsigned lo,
+			     unsigned hi);
+int fki_fault_register_s(unsigned int slot, unsigned long lo, unsigned long hi,
+			 int (*handler)(unsigned long far, unsigned long esr, void *regs));
+void fki_fault_unregister_s(unsigned int slot);
+long fki_net_send_s(unsigned int slot, const void *frame, unsigned long len);
+long fki_net_recv_s(unsigned int slot, void *buf, unsigned long len);
+long fki_net_pending_s(unsigned int slot);
+int fki_chan_open_s(unsigned int slot, unsigned int chan);
+void fki_chan_close_s(unsigned int slot, unsigned int chan);
+int fki_chan_reopen_s(unsigned int slot, unsigned int chan);
+long fki_chan_read_s(unsigned int slot, unsigned int chan, void *buf, unsigned long len);
+long fki_chan_write_s(unsigned int slot, unsigned int chan, const void *buf, unsigned long len);
+unsigned int fki_chan_state_s(unsigned int slot, unsigned int chan, unsigned long *in, unsigned long *out);
 #ifdef __cplusplus
 }
 #endif

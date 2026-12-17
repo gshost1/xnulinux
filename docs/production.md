@@ -25,7 +25,7 @@ What the PoC did to get each step running, and what replaces it. Ordered by what
 | Now | Replace with |
 |---|---|
 | `mk-macvm-disk.sh` merges the OS cryptex into the sealed System volume (breaks the seal) | Graft the OS and App cryptexes at boot as macOS does (`graftdmg`), so the System volume stays sealed and an OS update replaces only the cryptex |
-| `kc-amfi-platform.py` patches AMFI's expected platform version in the kernel collection | Build the collection from the same macOS build as the disk (one version source), no byte patching |
+| `link.sh` has `kc-amfi-platform.py` patch AMFI in the kernel collection (its expected platform version, its version-restriction check) for the kit's older disks; `vm-xnu-rebuild.sh` only when asked | Build the collection from the same macOS build as the disk (one version source), no byte patching |
 | `amfi_get_out_of_my_way=1`, `lp-sip0=0x802`, `kern.memorystatus_highwater_enabled=0` | Keep SIP/AMFI on; sign our plugin and kexts (ad-hoc trust cache of our own), only the unauthenticated-root bit stays |
 | `/chosen` UUIDs passed by hand (`root_uuid=`, `preboot_uuid=`) | Read from the disk's APFS container at load (xnu.ko or a host tool), no manual parameters (step one done: `mk-macvm-disk.sh` writes them to `mac.conf`, `xnulinux-boot.sh` reads it) |
 | Fixed `carve_base` (`0x200000000` in a 16 GB VM) with `nokaslr` so Linux's arm64 EFI stub does not place the kernel image inside the carve-out before `mem=` takes effect | Have `fki` choose the carve-out dynamically at load from the actual memory map (avoiding the kernel image and reserved regions), then re-enable KASLR |

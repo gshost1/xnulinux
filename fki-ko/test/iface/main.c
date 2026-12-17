@@ -26,7 +26,6 @@
 
 static char *t = "", *path = "", *dev = "", *blob = "";
 static unsigned long n, devn, pending, send, resv, rounds = 20000;
-static long want;
 static int cpus[NR_CPUS], cpus_n;	/* fki's cpu_list, when it was loaded with one */
 module_param(t, charp, 0);
 module_param(path, charp, 0);
@@ -38,7 +37,6 @@ module_param(pending, ulong, 0);
 module_param(send, ulong, 0);
 module_param(resv, ulong, 0);
 module_param(rounds, ulong, 0);
-module_param(want, long, 0);
 module_param_array(cpus, int, &cpus_n, 0);
 
 static int bad;
@@ -835,17 +833,6 @@ static void t_mem(void)
 		fki_contig_free(&c);
 }
 
-/* fki.ko was loaded with a carve-out (carve_base=, carve_mb=) that run.sh chose to be refused: want is the error */
-static void t_carve(void)
-{
-	struct fki_region c = {};
-	int err = fki_contig_alloc(2 << 20, &c);
-
-	CHECK(err == want, "fki_contig_alloc(2 MiB) with that carve-out = %d (to be %ld)", err, want);
-	if (!err)
-		fki_contig_free(&c);
-}
-
 /* ---- kernel faults of the foreign kernel ---- */
 
 static struct fault { unsigned long calls, far, esr, pc, pstate, x0; } flt;
@@ -942,7 +929,7 @@ static void t_fp(void)
 static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "enter", t_enter }, { "clock", t_clock }, { "idle", t_idle }, { "cpus", t_cpus }, { "net", t_net }, { "netwake", t_netwake },
 	{ "chan", t_chan },
-	{ "file", t_file }, { "blob", t_blob }, { "mem", t_mem }, { "carve", t_carve }, { "fault", t_fault }, { "undef", t_undef }, { "fp", t_fp },
+	{ "file", t_file }, { "blob", t_blob }, { "mem", t_mem }, { "fault", t_fault }, { "undef", t_undef }, { "fp", t_fp },
 };
 
 static int __init ifacetest_init(void)

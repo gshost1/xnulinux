@@ -5,9 +5,12 @@
 // built on a macOS host with Apple's own tools (scripts/mk-macvm-disk.sh). IOStorageFamily's IOBlockStorageDriver takes
 // this device, publishes its media, the GUID partition scheme finds the container partition and APFS mounts its volumes,
 // as on a Mac's internal SSD. I/O goes through the host: xnu.ko disk=, LINUX64_CALL_DISK_RW and _SIZE in
-// bsd/kern/linux64_host.c, done synchronously through a bounce buffer (the host reads and writes the file in Linux context).
+// bsd/kern/linux64_host.c, done synchronously (the host reads and writes the file in Linux context): straight into the
+// request's memory by physical address (LINUX64_CALL_DISK_RW_PHYS, no lock, so requests on several CPUs run side by side),
+// or, for a piece the host cannot reach that way, through a bounce buffer under one lock.
 // A write returns once it is in Linux's page cache; a flush (doSynchronize: DKIOCSYNCHRONIZE, which F_FULLFSYNC and the file
-// systems' barriers come down to) has the host fsync the file, LINUX64_CALL_DISK_SYNC.
+// systems' barriers come down to) has the host fsync the file on a thread of its own while this thread sleeps between
+// polls for the result (linux64_disk_sync: LINUX64_CALL_DISK_SYNC_START, _SYNC_POLL), so its CPU is free meanwhile.
 // IOBlockStorageDevice.h declares some of its virtual methods (doLockUnlockMedia, reportLockability,
 // reportPollRequirements, doDiscard) only under TARGET_OS_OSX; the collection's IOStorageFamily is the macOS one, so
 // without it this class's vtable is three slots short of the family's and the family's calls land on the wrong methods
@@ -27,6 +30,7 @@
 extern "C" uint64_t linux64_disk_size(void);
 extern "C" long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
 extern "C" long linux64_disk_sync(void);
+extern "C" long linux64_disk_rw_phys(int write, uint64_t phys, unsigned long length, unsigned long offset);
 
 namespace {
 constexpr UInt64 kBlockSize = 512;          // the partition table's LBA size as the host tools wrote it
@@ -38,6 +42,7 @@ class XnuDisk : public IOBlockStorageDevice {
     UInt64 fBlocks = 0, fBlockSize = kBlockSize;
     IOLock *fLock = nullptr;
     uint8_t *fBounce = nullptr;
+    volatile bool fPhysIO = true;               // the host moves bytes at physical addresses (LINUX64_CALL_DISK_RW_PHYS)
     char fVendor[8] = "Apple", fProduct[24] = "xnulinux Disk", fRevision[8] = "1.0", fInfo[4] = "";
 
 public:
@@ -172,27 +177,49 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
     IOByteCount total = nblks * fBlockSize, done = 0;
     IOReturn status = buffer->prepare();
     if (status == kIOReturnSuccess) {
-        IOLockLock(fLock);
         while (done < total) {
+            // The request's own memory, one physically contiguous segment at a time (no IOMMU mapping: the host reads
+            // the CPU's physical address). Anything the host refuses goes through the bounce buffer below, which
+            // reports a real I/O error; a host without the call (-ENXIO from linux64_rw) is not asked again.
+            IOByteCount segLen = 0;
+            addr64_t segPA = fPhysIO ? buffer->getPhysicalSegment(done, &segLen, kIOMemoryMapperNone) : 0;
+            if (segPA && segLen) {
+                IOByteCount piece = segLen < total - done ? segLen : total - done;
+                if (piece > kBounce)
+                    piece = kBounce;
+                long moved = linux64_disk_rw_phys(write, segPA, piece, block * fBlockSize + done);
+                if (moved == (long)piece) {
+                    done += piece;
+                    continue;
+                }
+                if (moved == -6) {
+                    fPhysIO = false;
+                    IOLog("XnuDisk: the host has no physical-address I/O; using the bounce buffer\n");
+                }
+            }
             IOByteCount piece = total - done < kBounce ? total - done : kBounce;
+            IOLockLock(fLock);
             if (write && buffer->readBytes(done, fBounce, piece) != piece) {
+                IOLockUnlock(fLock);
                 status = kIOReturnIOError;
                 break;
             }
             long moved = linux64_disk_rw(write, fBounce, piece, block * fBlockSize + done);
             if (moved != (long)piece) {
+                IOLockUnlock(fLock);
                 IOLog("XnuDisk: %s of %llu bytes at block %llu failed (%ld)\n", write ? "write" : "read", (UInt64)piece,
                       block + done / fBlockSize, moved);
                 status = kIOReturnIOError;
                 break;
             }
             if (!write && buffer->writeBytes(done, fBounce, piece) != piece) {
+                IOLockUnlock(fLock);
                 status = kIOReturnIOError;
                 break;
             }
+            IOLockUnlock(fLock);
             done += piece;
         }
-        IOLockUnlock(fLock);
         buffer->complete();
     }
     IOStorage::complete(completion, status, status == kIOReturnSuccess ? total : done);
@@ -200,7 +227,8 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
 }
 
 // The whole file to stable storage, whatever range was asked (an fsync has no smaller unit). No lock: the bounce buffer is
-// not used, and reads and writes may go on meanwhile.
+// not used, and reads and writes may go on meanwhile. It blocks until the host's fsync ends (seconds on a slow disk):
+// every caller is a thread that may sleep (IOMediaBSDClient's ioctls, the eject and shutdown flushes on their threads).
 IOReturn XnuDisk::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
 {
     long status = linux64_disk_sync();

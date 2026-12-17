@@ -23,7 +23,7 @@
 #ifndef _LINUX64_ABI_H_
 #define _LINUX64_ABI_H_
 
-#define LINUX64_ABI_VERSION 8
+#define LINUX64_ABI_VERSION 13	/* 13: XPD tracing is three 2048-record rings */
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
@@ -56,8 +56,22 @@ enum linux64_call {
 	LINUX64_CALL_DISK_SIZE      = 821,	/* a1 = u64 *: the system disk's size in bytes, 0 when there is none */
 	LINUX64_CALL_RANDOM         = 822,	/* a1 = buffer, a2 = length: bytes from the host's cryptographic generator */
 	LINUX64_CALL_DISK_SYNC      = 823,	/* a1 = i64 *: what was written to the system disk to stable storage; 0 or a
-					 * negative errno into *a1 */
+					 * negative errno into *a1. The calling CPU waits in the host for the whole fsync,
+					 * no interrupt or cross-call taken meanwhile; kept for callers that accept that.
+					 * _SYNC_START and _SYNC_POLL do not wait */
 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
+	LINUX64_CALL_DISK_RW_PHYS   = 825,	/* a1 = struct linux64_rw_req on the system disk, buf a physical address of XNU's DRAM
+					 * (the host moves the bytes there itself); -EINVAL: not one it can reach */
+	LINUX64_CALL_DISK_SYNC_START = 826,	/* a1 = u64 *: a flush of the system disk is wanted; the host starts it on a thread
+					 * of its own and returns at once with a ticket into *a1 (0, nothing started: no disk).
+					 * The fsync that answers a ticket begins after its START: a START while one runs gets
+					 * the next, one fsync for all STARTs made meanwhile */
+	LINUX64_CALL_DISK_SYNC_POLL  = 827,	/* a1 = a ticket of _SYNC_START, a2 = i64 *: 1 while no fsync begun after that
+					 * START has finished; then the negative errno of the newest fsync that failed and returned
+					 * after that START, else 0 (Linux reports a write-back error to one fsync only, and it may
+					 * belong to any write made before: the error stands for every ticket given before the failure
+					 * was seen, and a later fsync that succeeds does not clear it); -ENXIO: no disk; -EINVAL:
+					 * not a ticket the host gave */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
@@ -254,6 +268,25 @@ struct linux64_input_event {
  * of the host's (xnu.ko gives XNU no more, whatever its cpus parameter asks). A power of two (LINUX64_EL0_CPUS).
  */
 #define LINUX64_MAX_CPUS 32
+
+/*
+ * XPD tracing storage shared with xnu.ko (xpd.h's ring format; that header is not needed here). XNU exports
+ * linux64_xpd[LINUX64_XPD_RINGS][LINUX64_XPD_RING_BYTES] (64-byte aligned, zero-filled, writable) and
+ * linux64_xpd_map[LINUX64_CPU_SLOTS] (uint8, zero-filled, writable); xnu-ko writes linux64_xpd_map[slot] = ring index + 1
+ * after it initialises that ring. 0 means no ring (tracing off for that CPU). Three 2048-record rings use 0x300c0 bytes,
+ * inside the kernel collection's 0x40000-byte bound; xnu.ko refuses XPD tracing of more CPUs than that. The record count
+ * stays a power of two: ring positions are index & (LINUX64_XPD_RING_NREC - 1).
+ */
+#define LINUX64_XPD_RING_NREC 2048
+#define LINUX64_XPD_RINGS 3
+#define LINUX64_XPD_RING_BYTES (64 + LINUX64_XPD_RING_NREC * 32)
+#ifdef __cplusplus
+static_assert((unsigned long)LINUX64_XPD_RINGS * LINUX64_XPD_RING_BYTES <= 0x40000,
+    "the kernel collection has no room for a larger static XPD buffer");
+#else
+_Static_assert((unsigned long)LINUX64_XPD_RINGS * LINUX64_XPD_RING_BYTES <= 0x40000,
+    "the kernel collection has no room for a larger static XPD buffer");
+#endif
 
 /*
  * linux64_el0_stat[cpu][0][class]: exceptions taken from user space, by class; [cpu][1][class]: counter ticks from

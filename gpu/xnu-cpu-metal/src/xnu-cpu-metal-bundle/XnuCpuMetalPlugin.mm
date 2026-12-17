@@ -15,6 +15,8 @@
 #include <fcntl.h>
 #include <os/log.h>
 #include <mach-o/dyld.h>
+#include <libproc.h>
+#include <sys/proc_info.h>
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
 #include <atomic>
@@ -532,6 +534,80 @@ static NSUInteger xcmPixelFormatBpp(MTLPixelFormat fmt) {
     }
 }
 
+// An IOSurface made with kIOMapInhibitCache, kIOMapPostedWrite, kIOMapRealTimeCache or a posted-reordered cache mode is
+// mapped as Device memory, where any access that is not naturally aligned faults (EXC_ARM_DA_ALIGN). The iOS simulator's
+// display surfaces are such surfaces, and memmove's and the bridge's row copies load row tails unaligned (bytes per row
+// 1170 * 4 = 4680): SimMetalHost died at the first sync, and every simulator process drawing through it after it. Those
+// surfaces are copied with aligned accesses on the surface's side, through memory of the process's own.
+static bool xcmIOSurfaceIsDeviceMemory(IOSurfaceRef surf) {
+    static uint32_t (*getMode)(IOSurfaceRef) = (uint32_t (*)(IOSurfaceRef))dlsym(RTLD_DEFAULT, "IOSurfaceGetCacheMode");
+    if (!surf || !getMode) return false;
+    uint32_t mode = getMode(surf) & 0xf00;	/* kIOMapCacheMask */
+    return mode == 0x100 /* kIOMapInhibitCache */ || mode >= 0x600 /* kIOMapPostedWrite and the Device modes after it */;
+}
+// dev is Device memory: every access to it is naturally aligned (bytes up to 16-byte alignment, then 16-byte loads).
+static void xcmCopyFromDeviceMemory(void *dst, const void *dev, size_t len) {
+    const volatile uint8_t *s = (const volatile uint8_t *)dev;
+    uint8_t *d = (uint8_t *)dst;
+    for (; len && ((uintptr_t)s & 15); len--) *d++ = *s++;
+    for (; len >= 16; len -= 16, s += 16, d += 16) {
+        __uint128_t v;
+        __asm__ volatile("ldr %q0, [%1]" : "=w"(v) : "r"(s) : "memory");
+        memcpy(d, &v, 16);
+    }
+    for (; len; len--) *d++ = *s++;
+}
+static void xcmCopyToDeviceMemory(void *dev, const void *src, size_t len) {
+    volatile uint8_t *d = (volatile uint8_t *)dev;
+    const uint8_t *s = (const uint8_t *)src;
+    for (; len && ((uintptr_t)d & 15); len--) *d++ = *s++;
+    for (; len >= 16; len -= 16, s += 16, d += 16) {
+        __uint128_t v;
+        memcpy(&v, s, 16);
+        __asm__ volatile("str %q0, [%1]" : : "w"(v), "r"(d) : "memory");
+    }
+    for (; len; len--) *d++ = *s++;
+}
+static void xcmCopyFromSurface(IOSurfaceRef surf, void *dst, const void *src, size_t len) {
+    if (xcmIOSurfaceIsDeviceMemory(surf)) xcmCopyFromDeviceMemory(dst, src, len);
+    else memcpy(dst, src, len);
+}
+// The bytes of a surface plane's rows (base, bpr: xcmIOSurfacePlaneLayout's) into a texture.
+static bool xcmReplaceFromSurface(Xm2vTexture *tex, IOSurfaceRef surf, NSUInteger width, NSUInteger height,
+                                  const void *base, size_t bpr) {
+    if (!xcmIOSurfaceIsDeviceMemory(surf))
+        return xm2v_texture_replace_region(tex, 0, 0, 0, width, height, 1, 0, 0, base, bpr, 0);
+    size_t len = bpr * (size_t)height;
+    uintptr_t root = (uintptr_t)IOSurfaceGetBaseAddress(surf), b = (uintptr_t)base;
+    size_t alloc = IOSurfaceGetAllocSize(surf);
+    if (root && alloc && b >= root && b - root < alloc && len > alloc - (b - root)) len = alloc - (b - root);
+    uint8_t *copy = (uint8_t *)calloc(bpr, height);
+    if (!copy) return false;
+    xcmCopyFromDeviceMemory(copy, base, len);
+    bool ok = xm2v_texture_replace_region(tex, 0, 0, 0, width, height, 1, 0, 0, copy, bpr, 0);
+    free(copy);
+    return ok;
+}
+// A texture's pixels into a surface plane's rows; only each row's pixels are written to a Device-memory surface.
+static bool xcmGetBytesToSurface(Xm2vTexture *tex, IOSurfaceRef surf, void *base, size_t bpr, NSUInteger width,
+                                 NSUInteger height, MTLPixelFormat fmt) {
+    if (!xcmIOSurfaceIsDeviceMemory(surf))
+        return xm2v_texture_get_bytes(tex, base, bpr, 0, 0, 0, 0, width, height, 1, 0, 0);
+    uint8_t *copy = (uint8_t *)calloc(bpr, height);
+    if (!copy) return false;
+    bool ok = xm2v_texture_get_bytes(tex, copy, bpr, 0, 0, 0, 0, width, height, 1, 0, 0);
+    if (ok) {
+        size_t row = (size_t)width * xcmPixelFormatBpp(fmt);
+        if (row > bpr) row = bpr;
+        uintptr_t root = (uintptr_t)IOSurfaceGetBaseAddress(surf), b = (uintptr_t)base;
+        size_t alloc = IOSurfaceGetAllocSize(surf), end = (root && b >= root) ? alloc - (b - root) : SIZE_MAX;
+        for (size_t y = 0; y < height && y * bpr < end; y++)
+            xcmCopyToDeviceMemory((uint8_t *)base + y * bpr, copy + y * bpr, row < end - y * bpr ? row : end - y * bpr);
+    }
+    free(copy);
+    return ok;
+}
+
 // Resolve linear base pointer and bytes-per-row for an IOSurface plane (while locked),
 // treating '&'-prefixed lossless-compressed formats (&BGA, &b3a, &RhA, &R10, etc.) as linear
 // uncompressed rows and computing 64-byte aligned planes for 2-plane b3a8/&b3a when bpr==0.
@@ -596,13 +672,13 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
                 size_t allocSz = IOSurfaceGetAllocSize(_iosurface);
                 void *dst = xm2v_buffer_contents(_buffer->_handle);
                 size_t copySz = allocSz < (size_t)_buffer->_length ? allocSz : (size_t)_buffer->_length;
-                if (src && dst && copySz > 0) memcpy(dst, src, copySz);
+                if (src && dst && copySz > 0) xcmCopyFromSurface(_iosurface, dst, src, copySz);
             } else {
                 void *base = nullptr;
                 size_t bpr = 0;
                 if (xcmIOSurfacePlaneLayout(_iosurface, _iosurfacePlane, _width, _height, _pixelFormat, &base, &bpr)) {
                     std::lock_guard<std::mutex> copy(gIOSurfaceCopyLock);
-                    xm2v_texture_replace_region(_handle, 0, 0, 0, _width, _height, 1, 0, 0, base, bpr, 0);
+                    xcmReplaceFromSurface(_handle, _iosurface, _width, _height, base, bpr);
                 }
             }
             IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, nullptr);
@@ -621,7 +697,7 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
                 bool ok;
                 {
                     std::lock_guard<std::mutex> copy(gIOSurfaceCopyLock);
-                    ok = xm2v_texture_get_bytes(_handle, base, bpr, 0, 0, 0, 0, _width, _height, 1, 0, 0);
+                    ok = xcmGetBytesToSurface(_handle, _iosurface, base, bpr, _width, _height, _pixelFormat);
                 }
                 if (!ok) {
                     static int sSyncFailLogs = 0;
@@ -2836,6 +2912,15 @@ static id xcmDev_newCommandQueue(id self, SEL) {
 static id xcmDev_newCommandQueueMax(id self, SEL, NSUInteger) {
     return xcmDev_newCommandQueue(self, nullptr);
 }
+// -[MTLDevice newCommandQueueWithDescriptor:] (macOS 15+): CoreSimulator's SimMetalHost makes every queue of the iOS
+// simulator's MTLSimDevice with it. _MTLDevice's own answers nil, so the simulator had no queue and QuartzCore in it no
+// renderer (backboardd: CA::WindowServer::SimServer::renderer() at NULL). The descriptor's count and log state are hints.
+static id xcmDev_newCommandQueueWithDescriptor(id self, SEL, id desc) NS_RETURNS_RETAINED;
+static id xcmDev_newCommandQueueWithDescriptor(id self, SEL, id desc) {
+    id q = xcmDev_newCommandQueue(self, nullptr);
+    if (xcmTraceOn()) fprintf(stderr, "XCM newCommandQueueWithDescriptor(%p) -> %p\n", (__bridge void *)desc, (__bridge void *)q);
+    return q;
+}
 static id xcmDev_newBufferLen(id self, SEL, NSUInteger length, MTLResourceOptions opts) {
     if (!gXm2vDevice || length == 0) return nil;
     Xm2vBuffer *b = xm2v_buffer_new(gXm2vDevice, length, opts, nullptr);
@@ -3122,9 +3207,13 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
                 CFRelease(matRef);
             }
             uint32_t seed = IOSurfaceGetSeed(surface);
-            Xm2vBuffer *bh = (rootBase && allocSz > 0)
-                ? xm2v_buffer_new(gXm2vDevice, allocSz, MTLResourceStorageModeShared, rootBase)
+            void *initial = rootBase;
+            if (rootBase && allocSz > 0 && xcmIOSurfaceIsDeviceMemory(surface) && (initial = malloc(allocSz)))
+                xcmCopyFromDeviceMemory(initial, rootBase, allocSz);
+            Xm2vBuffer *bh = (initial && allocSz > 0)
+                ? xm2v_buffer_new(gXm2vDevice, allocSz, MTLResourceStorageModeShared, initial)
                 : nullptr;
+            if (initial != rootBase) free(initial);
             IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
             if (bh) {
                 XcmBuffer *backingBuf = [[XcmBuffer alloc] initWithHandle:bh device:self options:MTLResourceStorageModeShared];
@@ -3932,6 +4021,7 @@ static Class createBackendDeviceClass(void) {
             {"resourcePatchingTypeForResourceType:", (IMP)xcmDev_zeroU1, "Q24@0:8Q16"},
             {"newCommandQueue", (IMP)xcmDev_newCommandQueue, "@16@0:8"},
             {"newCommandQueueWithMaxCommandBufferCount:", (IMP)xcmDev_newCommandQueueMax, "@24@0:8Q16"},
+            {"newCommandQueueWithDescriptor:", (IMP)xcmDev_newCommandQueueWithDescriptor, "@24@0:8@16"},
             {"newBufferWithLength:options:", (IMP)xcmDev_newBufferLen, "@32@0:8Q16Q24"},
             {"newBufferWithBytes:length:options:", (IMP)xcmDev_newBufferBytes, "@40@0:8^v16Q24Q32"},
             {"newBufferWithBytesNoCopy:length:options:deallocator:", (IMP)xcmDev_newBufferNoCopy, "@48@0:8^v16Q24Q32@?40"},
@@ -4159,13 +4249,43 @@ static void xcmCapsToRegistry(unsigned port, const char *backend) {
     if (kr != KERN_SUCCESS) os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: the device's capabilities were not taken by the kernel (%#x)", kr);
 }
 
+// metal2vulkan, the Vulkan loader and Mesa print to fd 2 with Rust's eprint!/stdio, and eprint! panics when the write
+// fails for any reason but EBADF. A process started with fd 2 closed can have reused it (Xcode's DTServiceHub, spawned by
+// xcodebuild: fd 2 is libdispatch's kqueue): the first notice then panics in the bridge, and on arm64e the unwind faults
+// (EXC_ARM_PAC_FAIL). fd 2 is the process's own there and cannot be swapped, so such a process gets no CPU Metal device.
+static bool xcmStderrIsStream(void) {
+    int size = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, nullptr, 0);
+    if (size <= 0) return true;
+    std::vector<struct proc_fdinfo> fds((size_t)size / sizeof(struct proc_fdinfo) + 16);
+    size = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds.data(), (int)(fds.size() * sizeof(struct proc_fdinfo)));
+    if (size <= 0) return true;
+    for (int i = 0; i < size / (int)sizeof(struct proc_fdinfo); i++) {
+        if (fds[i].proc_fd != STDERR_FILENO) continue;
+        uint32_t t = fds[i].proc_fdtype;
+        return t == PROX_FDTYPE_VNODE || t == PROX_FDTYPE_SOCKET || t == PROX_FDTYPE_PIPE;
+    }
+    return true;	/* closed: writes are EBADF, which eprint! ignores */
+}
+static bool xcmStderrRefused(void) {
+    if (xcmStderrIsStream()) return false;
+    os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: fd 2 of %{public}s is not a stream (stderr closed at launch, fd reused): "
+                 "no CPU Metal device in this process", getprogname());
+    return true;
+}
+
+// Set while the automatic Venus attempt runs and lavapipe will be tried after it: its failure is expected on a guest
+// whose host has no Venus renderer, and goes to the unified log alone, not to the process's stderr.
+static bool gXcmQuietOpenFailure;
+
 extern "C" id xnu_cpu_metal_open_device_direct(const char *loader, void *direct_driver_pfn,
                                                const char *icd_json, const char *cache_dir, unsigned port) {
     if (gSingletonDevice) return gSingletonDevice;
+    if (xcmStderrRefused()) return nil;
     gXm2vDeviceOpened = xm2v_device_open_direct(loader, direct_driver_pfn, icd_json, cache_dir);
     if (!gXm2vDeviceOpened) {
         const char *err = xm2v_last_error();
-        fprintf(stderr, "XnuCpuMetal: xm2v_device_open failed (cache=%s): %s\n", cache_dir ?: "(null)", err ?: "?");
+        if (!gXcmQuietOpenFailure)
+            fprintf(stderr, "XnuCpuMetal: xm2v_device_open failed (cache=%s): %s\n", cache_dir ?: "(null)", err ?: "?");
         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: xm2v_device_open failed (prog=%{public}s uid=%u cache=%{public}s): %{public}s",
                      getprogname(), (unsigned)getuid(), cache_dir ?: "(null)", err ?: "?");
         return nil;
@@ -4192,6 +4312,41 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
     return xnu_cpu_metal_open_device_direct(loader, nullptr, icd_json, cache_dir, port);
 }
 
+// A Venus open that failed is remembered for the boot, beside the user's shader cache: <cache>/venus-down holds
+// kern.bootsessionuuid. The XnuDrm kext is loaded whether or not the host runs a Venus renderer (xnudrmd), and a
+// failed attempt costs every Metal process a driver load and a Vulkan instance (~130 ms) before lavapipe.
+static std::string xcmBootSession(void) {
+    char uuid[64] = {};
+    size_t len = sizeof(uuid) - 1;
+    if (sysctlbyname("kern.bootsessionuuid", uuid, &len, nullptr, 0) != 0) return {};
+    return std::string(uuid, strnlen(uuid, sizeof(uuid)));
+}
+static bool xcmVenusKnownDown(const char *cacheDir) {
+    if (!cacheDir || !cacheDir[0]) return false;
+    std::string boot = xcmBootSession();
+    if (boot.empty()) return false;
+    char path[600], have[64] = {};
+    snprintf(path, sizeof(path), "%s/venus-down", cacheDir);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, have, sizeof(have) - 1);
+    close(fd);
+    return n > 0 && boot == std::string(have, (size_t)n);
+}
+static void xcmVenusMarkDown(const char *cacheDir) {
+    if (!cacheDir || !cacheDir[0]) return;
+    std::string boot = xcmBootSession();
+    if (boot.empty()) return;
+    char path[600], tmp[620];
+    snprintf(path, sizeof(path), "%s/venus-down", cacheDir);
+    snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    bool ok = write(fd, boot.data(), boot.size()) == (ssize_t)boot.size();
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) unlink(tmp);
+}
+
 /* ======================== Bundle Principal Class ======================== */
 
 @interface XnuCpuMetalDevice : IOGPUMetalDevice
@@ -4216,6 +4371,7 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
     static std::mutex openLock;
     std::lock_guard<std::mutex> opening(openLock);
     if (gSingletonDevice) return gSingletonDevice;
+    if (xcmStderrRefused()) return nil;
 
     Dl_info info = {};
     std::string contentsDir;
@@ -4327,6 +4483,13 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
         fprintf(stderr, "XnuCpuMetal: %s[%d]: no directory takes the shader cache: shaders are kept in memory alone\n",
                 getprogname(), (int)getpid());
 
+    // Venus chosen by itself (no override) and already found down this boot: lavapipe straight away.
+    if (useVenus && !forcedBackend && !customDriver && !lvpDylib.empty() && xcmVenusKnownDown(cacheDir)) {
+        useVenus = false;
+        directDylib = lvpDylib;
+        icdJson = lvpIcd;
+    }
+
     auto configureLavapipeEnv = [&]() {
         // Configure Mesa lavapipe LLVM JIT disk cache (bounded, overridable by caller).
         if (cacheDir[0]) {
@@ -4344,6 +4507,15 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
             size_t sz = sizeof(ncpu);
             if (sysctlbyname("hw.ncpu", &ncpu, &sz, nullptr, 0) != 0 || ncpu < 1) ncpu = 1;
             int lpThreads = (ncpu <= 1) ? 0 : (ncpu > 2 ? 2 : ncpu);
+            // An XPC service gets a clean environment (CoreSimulator's SimMetalHost, which draws for the whole iOS
+            // simulator): the user's global default XnuCpuMetalLavapipeThreads (defaults write -g ... -int N) sets it there.
+            if (CFPropertyListRef v = CFPreferencesCopyValue(CFSTR("XnuCpuMetalLavapipeThreads"), kCFPreferencesAnyApplication,
+                                                             kCFPreferencesCurrentUser, kCFPreferencesAnyHost)) {
+                int n = -1;
+                if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &n);
+                CFRelease(v);
+                if (n >= 0 && n <= 64) lpThreads = n;
+            }
             char buf[16];
             snprintf(buf, sizeof(buf), "%d", lpThreads);
             setenv("LP_NUM_THREADS", buf, 0);
@@ -4405,12 +4577,15 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
 
     id dev = nil;
     if (directPfn || !icdJson.empty()) {
+        gXcmQuietOpenFailure = useVenus && !forcedBackend && !customDriver && !lvpDylib.empty();
         dev = xnu_cpu_metal_open_device_direct(loader.c_str(), directPfn, icdJson.c_str(), cacheDir, port);
+        gXcmQuietOpenFailure = false;
         if (dev && backend) xcmCapsToRegistry(port, backend);
     }
     if (!dev && useVenus && !forcedBackend && !customDriver && !lvpDylib.empty()) {
         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: Venus backend open failed (%{public}s), falling back to lavapipe",
                      xm2v_last_error() ?: "?");
+        xcmVenusMarkDown(cacheDir);
         configureLavapipeEnv();
         void *lvpPfn = xcmLoadDirectDriver(lvpDylib);
         dev = xnu_cpu_metal_open_device_direct(loader.c_str(), lvpPfn, lvpIcd.c_str(), cacheDir, port);

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # scripts/xnulinux-boot.sh (start, --wait, stop) and scripts/install-service.sh on a stand-in host. The scripts are the
 # repository's, with one change made here: the system paths they name (/sys/module, /proc/irq, /run, /etc, /var/tmp,
-# /var/log, /dev/dri, /dev/xnu-chan0, /sys/devices/system/cpu, /lib/modules) start under a temporary directory. sudo runs its command; make, insmod,
+# /var/log, /dev/dri, /dev/xnu-chan0 and -gN-chan0, /sys/devices/system/cpu, /lib/modules) start under a temporary
+# directory, and /dev/kmsg is the stand-in ring buffer. sudo runs its command; make, insmod,
 # rmmod, dmesg, journalctl, systemctl are stand-ins. The stand-in insmod of xnu.ko "runs" as the real one does (it
 # returns when the run ends) and ends as its scenario says: by a halt, a panic, a stop, or by not loading at all.
 . "$(dirname "$0")/lib.sh"
@@ -16,6 +17,7 @@ for s in xnulinux-boot.sh install-service.sh; do	# the system paths, under $R
   sed -e "s|/sys/module|$R/sys/module|g" -e "s|/sys/devices/system/cpu|$R/sys/devices/system/cpu|g" -e "s|/proc/irq|$R/proc/irq|g" \
     -e "s|/proc/sys/vm|$R/proc/sys/vm|g" -e "s|/run/xnu-irq-affinity|$R/run/xnu-irq-affinity|g" -e "s|/etc/|$R/etc/|g" \
     -e "s|/var/tmp|$R/var/tmp|g" -e "s|/var/log/xnulinux|$R/var/log/xnulinux|g" -e "s|/dev/dri|$R/dev/dri|g" -e "s|/dev/xnu-chan0|$R/dev/xnu-chan0|g" -e "s|/lib/modules|$R/lib/modules|g" \
+    -e "s|/run/xnulinux-cow|$R/run/xnulinux-cow|g" -e "s|/dev/mapper|$R/dev/mapper|g" -e "s|/dev/xnu-g|$R/dev/xnu-g|g" -e "s|/dev/kmsg|$T/ring|g" \
     "$REPO/scripts/$s" > "$P/scripts/$s"
 done
 
@@ -26,7 +28,8 @@ exec "$@"
 EOF
 stub make <<'EOF'
 [ ! -e "$T/make-fails" ] || { echo "fki.c:1:1: error: the stand-in make was told to fail"; exit 2; }
-for a in "$@"; do case $a in M=*) d=${a#M=}; n=$(basename "$d"); : > "$d/${n%-ko}.ko";; esac; done
+for a in "$@"; do case $a in M=*) d=${a#M=}; n=$(basename "$d");; XNU_MOD=*) xm=${a#XNU_MOD=};; esac; done
+: > "$d/${xm:-${n%-ko}}.ko"	# (--slot N: xnu.ko as xnuN)
 EOF
 stub modinfo <<'EOF'
 [ -e "$T/no-srcversion" ] && echo || echo SRC1	# a kernel without CONFIG_MODULE_SRCVERSION_ALL: an empty field
@@ -47,6 +50,15 @@ stub lsblk <<'EOF'
 [ -e "$T/rotates" ] && echo 1 || echo 0
 EOF
 stub sync < /dev/null
+stub losetup <<'EOF'
+case $1 in
+--find) n=0; while [ -e "$R/dev/loop$n" ]; do n=$((n + 1)); done; echo "${*: -1}" > "$R/dev/loop$n"; echo "$R/dev/loop$n";;
+-d) rm "$2";;
+esac
+EOF
+stub dmsetup <<'EOF'
+case $1 in create) mkdir -p "$R/dev/mapper"; : > "$R/dev/mapper/$2";; remove) rm "$R/dev/mapper/${*: -1}";; esac
+EOF
 stub systemctl < /dev/null
 stub systemd-run < /dev/null
 stub sleep <<'EOF'
@@ -81,7 +93,7 @@ stub insmod <<'EOF'
 case $1 in
 *fki.ko)
   mkdir -p "$R/sys/module/fki/parameters"; echo SRC1 > "$R/sys/module/fki/srcversion"; : > "$R/sys/module/fki/parameters/cpu_list"
-  for a in "$@"; do case $a in carve_base=*|carve_mb=*) echo "${a#*=}" > "$R/sys/module/fki/parameters/${a%%=*}";; esac; done
+  for a in "$@"; do case $a in carve_base=*|carve_mb=*|slots=*) echo "${a#*=}" > "$R/sys/module/fki/parameters/${a%%=*}";; esac; done
   exit 0;;
 esac
 read -r how after < "$T/scenario"
@@ -90,11 +102,14 @@ noload) echo "insmod: ERROR: could not insert module $1: Unknown symbol in modul
 refused) klog "fki: xnu: FKI caps 0x000000000000000c"; klog "fki: xnu: cannot read the trust cache, err 0xfffffffffffffffe"
   echo "insmod: ERROR: could not insert module $1: Unknown symbol in module" >&2; exit 1;;	# xnu.ko's init returned -2
 esac
-mkdir -p "$R/sys/module/xnu/parameters"; echo 0 > "$R/sys/module/xnu/parameters/stop_run"
-klog "fki: xnu: mode=3: the kernel collection"; klog "fki: darwin console: xnulinux# "
+m=$(basename "$1" .ko)	# xnu, or slot N's xnuN
+mkdir -p "$R/sys/module/$m/parameters"; echo 0 > "$R/sys/module/$m/parameters/stop_run"
+g=${m#xnu}; g=${g:+g$g }	# slot N's lines start "fki: gN xnu: "
+klog "fki: ${g}xnu: mode=3: the kernel collection"; klog "fki: ${g}xnu: contiguous DRAM at phys 0x0000000600000000"
+klog "fki: darwin console: xnulinux# "
 s=$SECONDS
 while :; do
-  if [ "$(cat "$R/sys/module/xnu/parameters/stop_run" 2>/dev/null)" = 1 ]; then klog "fki: xnu: run stopped by the host (stop_run)"; exit 0; fi
+  if [ "$(cat "$R/sys/module/$m/parameters/stop_run" 2>/dev/null)" = 1 ]; then klog "fki: xnu: run stopped by the host (stop_run)"; exit 0; fi
   if [ -n "${after:-}" ] && [ $((SECONDS - s)) -ge "$after" ]; then
     case $how in
     halt) klog "fki: xnu: the hosted system halted: run ended";;
@@ -134,6 +149,7 @@ check '... the console level lets an alert (an XNU panic) through to the VM cons
 check "... Linux's device interrupts are off XNU's CPU (CPUS=1 of 4: mask e)" is "$R/proc/irq/default_smp_affinity" e
 check "... XNU's CPU is out of the deep idle states, the others are not" [ "$(cat "$R"/sys/devices/system/cpu/cpu[01]/cpuidle/state1/disable | tr -d '\n')" = 10 ]
 check '... and xnu.ko is given no console input file: its console reads channel 0' not called '^insmod xnu-ko/xnu.ko .*console_in='
+check "... with fki's carve-out: the page cache is not dropped first" [ ! -s "$R/proc/sys/vm/drop_caches" ]
 boot stop; s=$?
 check 'stop ends it: status 0, xnu.ko unloaded' [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^hosted system stopped' "$T/out")" != 0 ]
 check '... after a sync typed into the hosted console (channel 0)' is "$R/dev/xnu-chan0" sync
@@ -141,6 +157,9 @@ check '... and gives the interrupts their CPUs back, each its own (f, f, 3)' \
   [ "$(cat "$R/proc/irq/default_smp_affinity" "$R/proc/irq/1/smp_affinity" "$R/proc/irq/2/smp_affinity" | tr '\n' ' ')" = "f f 3 " ]
 check '... and the idle states' is "$R/sys/devices/system/cpu/cpu0/cpuidle/state1/disable" 0
 check '... with nothing left in /run' [ ! -e "$R/run/xnu-irq-affinity" ]
+host; echo 0 > "$R/sys/module/fki/parameters/carve_mb"; boot; s=$?; boot stop
+check 'fki without a carve-out (DRAM from CMA): the page cache is dropped and memory compacted first' \
+  eval '[ $s = 0 ] && is "$R/proc/sys/vm/drop_caches" 3 && is "$R/proc/sys/vm/compact_memory" 1'
 
 # ---- the disk's medium
 host; touch "$T/rotates"; boot; boot stop
@@ -266,6 +285,77 @@ check '... and stop alone stops it' [ $s = 0 -a ! -d "$R/sys/module/xnu" ]
 host; boot; s=$?; boot stop
 check "a start has the input file, the framebuffer dump, and the disk's Preboot folder" eval \
   '[ $s = 0 ] && has "input_in=$R/var/tmp/xnu-input" && has "fb_dump=$R/var/tmp/xnu-fb.raw" && has preboot_uuid=66666666-7777-8888-9999-000000000000'
+
+# ---- the options of a CI start: CPUs, memory, headless, the disk under a copy-on-write layer
+host; boot --headless --cpus 2 --ram 4096; s=$?
+check '--headless --cpus 2 --ram 4096: the start runs, with 2 CPUs and 4096 MB' eval '[ $s = 0 ] && has cpus=2 && has ram_mb=4096'
+check '... no framebuffer (fb_width=0), XnuInput off (xnu-headless=1)' eval 'has fb_width=0 && called "bootargs=.* xnu-headless=1"'
+check '... and no input file or framebuffer dump' eval '! has "input_in=$R/var/tmp/xnu-input" && ! has "fb_dump=$R/var/tmp/xnu-fb.raw" && [ ! -e "$R/var/tmp/xnu-input" ]'
+boot stop
+for bad in '--cpus 0' '--cpus 33' '--ram 1g' '--cow'; do
+  host; boot $bad; s=$?
+  check "$bad is refused before anything starts" [ $s = 2 -a ! -d "$R/sys/module/xnu" ]
+done
+host; truncate -s 1M "$R/var/tmp/mac.img"; boot --cow "$R/var/tmp/run.cow"; s=$?
+check '--cow FILE: the start runs on a snapshot of the disk, whose writes go to FILE' \
+  eval '[ $s = 0 ] && has "disk=$R/dev/mapper/xnulinux-cow" && called "^dmsetup create xnulinux-cow --table 0 2048 snapshot "'
+check '... the disk itself on a read-only loop device, FILE sparse and the disk'"'"'s size' \
+  eval 'called "^losetup --find --show --read-only $R/var/tmp/mac.img" && [ "$(stat -c %s "$R/var/tmp/run.cow")" = 1048576 ]'
+boot stop; s=$?
+check '... stop takes the snapshot and its loop devices down, FILE stays' \
+  eval '[ $s = 0 ] && [ ! -e "$R/dev/mapper/xnulinux-cow" ] && ! ls "$R"/dev/loop* 2>/dev/null && [ -e "$R/var/tmp/run.cow" ]'
+host; truncate -s 1M "$R/var/tmp/mac.img"; boot --cow "$R/var/tmp/mac.img"; s=$?
+check '--cow naming the disk itself is refused, and the disk is left as it was' \
+  eval '[ $s = 1 ] && grep -q "names the disk itself" "$T/out" && [ "$(stat -c %s "$R/var/tmp/mac.img")" = 1048576 ] && [ ! -e "$R/run/xnulinux-cow" ]'
+
+echo noload > "$T/scenario"; boot --cow "$R/var/tmp/run.cow"; s=$?
+check '--cow on a start where xnu.ko does not load: no snapshot or loop device is left behind' \
+  eval '[ $s = 1 ] && [ ! -e "$R/dev/mapper/xnulinux-cow" ] && ! ls "$R"/dev/loop* 2>/dev/null && [ ! -e "$R/run/xnulinux-cow" ]'
+
+# ---- several hosted systems: --slot N
+host; boot --headless --slot 8; s=$?
+check '--slot 8 is refused before anything starts' [ $s = 2 -a "$(grep -c -- '--slot is 0 to 7' "$T/out")" = 1 ]
+host; boot --slot 1; s=$?
+check '--slot 1 without --headless is refused (the display is slot 0'"'"'s)' [ $s = 2 -a "$(grep -c 'needs --headless' "$T/out")" = 1 ]
+host; boot --headless --slot 1; s=$?
+check '--slot 1 on an fki.ko of one slot is refused, saying what it needs' \
+  [ $s = 1 -a "$(grep -c 'needs it loaded with slots=2' "$T/out")" = 1 -a ! -d "$R/sys/module/xnu1" ]
+host; echo 4 > "$R/sys/module/fki/parameters/slots"; truncate -s 1M "$R/var/tmp/mac.img"; echo source > "$P/xnu-ko/x.c"
+boot --headless --slot 0; s0=$?; boot --headless --slot 1 --cow "$R/var/tmp/run1.cow"; s=$?
+check '--slot 0 and --slot 1 run side by side: modules xnu and xnu1' [ $s0 = 0 -a $s = 0 -a -d "$R/sys/module/xnu" -a -d "$R/sys/module/xnu1" ]
+check "... each on its own CPUs, 1 and 2 (Linux's CPU 0 stays Linux's)" \
+  eval 'called "^insmod xnu-ko/xnu.ko .*slot=0 cpu_list=1( |$)" && called "^insmod build/xnu-slot1/xnu-ko/xnu1.ko .*slot=1 cpu_list=2( |$)"'
+check '... xnu1.ko is xnu.ko built apart under its own name, from its sources' \
+  eval 'called "^make .*M=$P/build/xnu-slot1/xnu-ko .*XNU_MOD=xnu1( |$)" && is "$P/build/xnu-slot1/xnu-ko/x.c" source'
+check "... slot 1's snapshot and keystore are its own" \
+  eval 'called "^insmod build/xnu-slot1/xnu-ko/xnu1.ko .* disk=$R/dev/mapper/xnulinux-cow-1 .*keystore=$R/var/tmp/xnu-keystore-1.bin " && [ -e "$R/run/xnulinux-cow-1" ]'
+check "... the interrupts are off both slots' CPUs (mask 9), the kernel log is not cleared and the page cache not dropped" \
+  eval 'is "$R/proc/irq/default_smp_affinity" 9 && ! called "^dmesg -C" && [ ! -s "$R/proc/sys/vm/drop_caches" ]'
+boot stop --slot 1; s=$?
+check 'stop --slot 1 ends slot 1 alone, after a sync typed into its console' \
+  eval '[ $s = 0 ] && [ ! -d "$R/sys/module/xnu1" ] && [ -d "$R/sys/module/xnu" ] && is "$R/dev/xnu-g1-chan0" sync && [ ! -e "$R/dev/mapper/xnulinux-cow-1" ]'
+check "... and leaves the interrupts as they are while slot 0 runs" is "$R/proc/irq/default_smp_affinity" 9
+boot stop --slot 0; s=$?
+check '... the last stop gives the interrupts their CPUs back' \
+  eval '[ $s = 0 ] && [ ! -d "$R/sys/module/xnu" ] && is "$R/proc/irq/default_smp_affinity" f && [ ! -e "$R/run/xnu-irq-affinity" ]'
+host; echo 4 > "$R/sys/module/fki/parameters/slots"; boot --headless --slot 1; s0=$?; boot stop --slot 1 --no-sync; s=$?
+check 'stop --slot 1 --no-sync ends slot 1 with nothing typed into its console (a disk that is thrown away)' \
+  eval '[ $s0 = 0 ] && [ $s = 0 ] && [ ! -d "$R/sys/module/xnu1" ] && [ ! -s "$R/dev/xnu-g1-chan0" ]'
+for bad in '--no-sync extra' '--slot' '--slot 9 --no-sync'; do
+  host; boot --headless; eval "boot stop $bad"; s=$?
+  check "stop $bad is refused, and the hosted system runs on" [ $s = 2 -a -d "$R/sys/module/xnu" -a "$(grep -c 'stop is said alone' "$T/out")" = 1 ]
+  boot stop
+done
+host; boot; s=$?
+check "a start returns once XNU's DRAM is allocated: no fixed wait of 5 s" eval '[ $s = 0 ] && not called "^sleep 5( |$)"'
+boot stop
+host; echo 'BOOTARGS="from-the-conf=1"' > "$R/etc/xnulinux.conf"; BOOTARGS="from-the-environment=1" boot; s=$?; boot stop
+check 'BOOTARGS in the environment is not replaced by /etc/xnulinux.conf'"'"'s (the environment comes last)' \
+  eval '[ $s = 0 ] && called "bootargs=\"from-the-environment=1( |\")" && not called "from-the-conf=1"'
+host; echo 'BOOTARGS="from-the-conf=1"' > "$R/etc/xnulinux.conf"; boot; s=$?; boot stop
+check '... and without it the configuration file still says' eval '[ $s = 0 ] && called "bootargs=\"from-the-conf=1( |\")"'
+host; echo 4 > "$R/sys/module/fki/parameters/slots"; boot --headless --slot 3 --cpus 1; s=$?
+check '--slot 3 of one CPU on a host of 4 is refused: CPU 4 is not there' [ $s = 1 -a "$(grep -c 'this host has 4' "$T/out")" = 1 ]
 
 # ---- the installer
 host; : > "$T/sudo-asks"

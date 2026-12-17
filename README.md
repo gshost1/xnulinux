@@ -1,6 +1,144 @@
-# xnulinux
+# xnulinux · Headless iOS Simulator and macOS CI on ARM Linux
 
-Run macOS userspace on Linux by loading the macOS kernel into it.
+This research fork of [AFK-surf/xnulinux](https://github.com/AFK-surf/xnulinux) explores how much setup work
+a group of iOS tests can share. Boot macOS, start a simulator, get the app ready, then save the running machine.
+Each test can start from that same screen and make its own changes.
+
+On one 96-CPU ARM server, **32 simulator instances ran a UI task concurrently**. Across 32 trials, all
+1,024 tasks finished without a guest panic. A separate Swift experiment ran 48 builds concurrently.
+
+**Source only.** Bring your own Xcode, runtime and system inputs. This tree includes the fork backend,
+CPU rendering changes, workload code and tests. It excludes prepared images, memory snapshots, private
+input archives, infrastructure automation and Apple binaries. The original run environment cannot be
+recreated from this archive alone. Use disposable test systems and trusted workloads. See the
+[security limitations](docs/production.md) before running the hosted system.
+
+## Try the restore checks on Linux
+
+From the repository root, with Python 3, run the driver against its built-in test double. No Mac,
+KVM, credentials or privileged commands are needed for this example.
+
+```sh
+out=$(mktemp -d)
+python3 tools/samemoment/samemoment.py run --backend fake --out "$out/trial"
+python3 tools/samemoment/samemoment.py report "$out/trial"
+```
+
+Expect eight passing assertions covering process state, a live conversation, file rollback, timers,
+clock continuity, kernel identity, host responsiveness and usability. These are synthetic results.
+See [the assertions](tools/samemoment/assertions.py) and [the live adapter](tools/samemoment/fc_xnu_backend.py).
+
+## Two simulators, one runtime
+
+For a smaller experiment, use one prepared **macOS** environment with Xcode selected, first launch
+complete, and the iOS 27.0 runtime installed once. The reference setup used Xcode 27.0 (27A266a),
+iOS build 24A434 and the iPhone 17e device type. Run these commands as the simulator user in macOS.
+
+```sh
+xcodebuild -version
+xcrun simctl list runtimes
+python3 tools/simulator/pair.py
+python3 tools/simulator/pair.py --apply
+```
+
+The first Python command previews the plan. The second creates missing devices named
+`xnulinux-A` and `xnulinux-B`, waits for each to boot and prints their separate UDIDs.
+Both use one runtime installation. Target a device by UDID when running tests. Repeating the
+command reuses matching devices and preserves their data. A conflicting name or runtime build
+stops setup. To stop either device, use `xcrun simctl shutdown <UDID>` with its printed ID.
+
+This example shares a macOS session. The benchmark below used one simulator **per restored VM**.
+The [pair helper](tools/simulator/pair.py) has mocked command tests. Its live two-device run is
+still unverified. The [runtime manifest](tools/cloud/host/sim-runtime.lock) identifies the reference
+runtime. The two Git bundles listed in [the original input manifest](tools/cloud/host/inputs.lock)
+are WebDriverAgent and evaluation code, separate from the runtime.
+
+## What gets copied?
+
+In the base project, Linux hosts XNU through two modules. For the fork experiment, that Linux
+kernel runs inside a Firecracker microVM. Restoring the whole VM preserves the guest physical
+addresses in XNU’s page tables. KVM maps those addresses to host pages for each VM.
+
+```text
+ARM Linux host + KVM
+    shared snapshot of Linux + xnulinux + a booted iOS Simulator
+        ├─ Firecracker A   private writes + independent disk changes
+        ├─ Firecracker B   private writes + independent disk changes
+        └─ …               shared pages until a child writes
+```
+
+The host needs ARM64 KVM access for this path. The guest Linux kernel needs the CPU features
+in [Requirements](#requirements). The base xnulinux path can also run without Firecracker.
+
+| Where to look | What it does |
+| --- | --- |
+| [Firecracker API](scripts/fcvm.py) and [pool backend](scripts/xnu_fork_backend.py) | Restore, talk to and retire children |
+| [Runner](scripts/xnu-runnerd) and [client](scripts/xnu-ci) | Run CI jobs and manage warm slots |
+| [Pool CLI tests](tests/fork/test_fork_pool_cli.py) | Exercise `--mode pool --pool-backend fork` with stand-ins |
+| [CPU Metal plugin](gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm) | Render the simulator without a physical Apple GPU |
+| [Guest UI task](tools/bench/wda.py) | Drive a prepared TrailBlaze installation with WebDriverAgent |
+| [Swift analysis](tools/bench/swift.py) | Compare paired build times and reject incomplete samples |
+| [Kernel trace patch](xnu-patches/0032-linux64-xpd-records.patch) | Record lock and CPU events for panic analysis |
+| [Disk builder](tools/cloud/vm/build-disk-linux.sh) | Build the system disk on Linux from locally supplied and fetched inputs |
+
+The live measurements used a separate experiment harness. The full runner-to-client path with
+real forked simulator guests still needs end-to-end validation. The runner requires a compatible
+parent image, Firecracker executable and spawn helper. A regular macOS disk alone is insufficient.
+
+## Measurements and limits
+
+The UI workload opened TrailBlaze, read its accessibility tree, tapped Maps and captured a screenshot.
+A lock timeout during concurrent restores led us to use 4 KiB snapshot backing and resume at most
+20 children at once. All 32 could then run together. We changed both settings for the repeat trials.
+
+| Measurement | First boot | Fresh boot |
+| --- | ---: | ---: |
+| Completed UI tasks, three waves of 32 | 96/96 | 96/96 |
+| Peak sampled whole-host memory | 117.91 GB | 117.50 GB |
+| Median restored child ready | 315.4 ms | 306.6 ms |
+| Median private dirty memory after 60 s idle | 154.9 MiB | 155.8 MiB |
+| Median idle discard | 180.1 ms | 182.1 ms |
+| Worst idle discard | 197.2 ms | 268.7 ms |
+| Median discard after UI work | 308.7 ms | 306.4 ms |
+
+These two follow-up sessions measured the whole host once per second after stopping the parent
+and removing its redundant snapshot. The server had 742 GiB installed. The children ran under
+a 128 GB cgroup limit with swap disabled. A sample can miss a transient peak. The idle figures
+come from another 96 children per boot. **191/192** met the 250 ms idle discard limit, so the
+every-child target was missed. Ready times exclude preparing the snapshot.
+
+The Swift workload used clean debug builds of `swift-argument-parser` without simulators.
+Two 48-child batches completed in 45.39 s and 44.32 s. The latter works out to 3,899 builds/hour
+during the build phase only. Its median child build took 41.1 s against 31.61 s for the parent.
+The group used about 112 GB while the whole host reached 185 GB.
+
+For that build experiment, apply [the overlay](tools/bench/firecracker/fc-zero-overlay.patch)
+then [the guard](tools/bench/firecracker/fc-zero-guard.patch) to Firecracker v1.18.0
+(`eaf83bb718a559d324613d566eaf776b31a62340`). [zero_ranges.py](tools/bench/zero_ranges.py)
+computes ranges for a specific immutable memory file. Regenerate them after copying the file.
+Use both patches together. The simulator experiment used the ordinary file-backed restore.
+
+## Local checks
+
+Run on Linux with Python 3, Bash, a C compiler and the usual Linux development tools.
+Hardware-dependent tests can skip on other hosts.
+
+```sh
+python3 -m unittest discover -s tools/simulator
+python3 -m unittest discover -s tools/bench
+python3 -m unittest discover -s tests/fork
+python3 -m unittest discover -s tests/tools
+python3 scripts/xnu-runnerd-v4-test.py
+bash scripts/xnu-runnerd-mock-test.sh
+bash tests/scripts/run.sh
+bash xnu-ko/test/run.sh
+bash tools/agent/test/run.sh
+```
+
+## Base xnulinux project
+
+The remaining setup instructions and screenshots describe the upstream hosted system.
+Build from this fork for the experimental paths above.
 
 xnulinux builds XNU, the open-source kernel of macOS, from Apple's published sources and runs it as a loadable kernel
 module (`xnu.ko`) inside an unmodified arm64 Linux kernel. The hosted XNU drives the CPU and MMU directly, so macOS
@@ -54,7 +192,7 @@ in the boot configuration to provide a custom brand string.
  xnu.ko   (APSL side: loads and runs the kernel collection)
    ↕ FKI, the foreign kernel interface (fki_*)
  fki.ko   (GPL side: CPUs, memory, faults, IPIs, files, network, host calls)
- Linux kernel (stock distro kernel, 4K pages, PAC)
+ Linux kernel (stock distro kernel, 4K pages (16K: the 16K XNU build), PAC)
 ```
 
 - **CPUs**: each hosted CPU is a Linux kernel thread pinned to a Linux CPU. XNU runs on it until it calls the host
@@ -100,7 +238,7 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 
 ## Requirements
 
-- An arm64 Linux host with PAC (`FEAT_PAuth`), 4K pages, and at least 16 GB of RAM (8 GB reserved for the hosted
+- An arm64 Linux host with PAC (`FEAT_PAuth`), 4K pages (or 16K, with `scripts/vm-xnu-rebuild.sh` building the 16K XNU), and at least 16 GB of RAM (8 GB reserved for the hosted
   kernel). Tested on:
   - **NVIDIA DGX Spark** (bare-metal Ubuntu 24.04.5 LTS aarch64, Linux `7.0.0-1025-nvidia`; CPU rendering for now).
   - **Apple Silicon Mac (M1 or later)** running an arm64 Linux VM (`krunkit` for GPU access via virtio-gpu Venus, or
@@ -112,7 +250,9 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 ## Building and running
 
 1. `scripts/vm-xnu-build.sh` (on the arm64 Linux host, once): sets up the macOS-DroidVM Linux toolchain and builds XNU
-   (`xnu-12377.121.6`) natively on arm64.
+   (`xnu-12377.121.6`) natively on arm64. It installs nothing: the host's packages are installed first with
+   `sudo bash tools/cloud/host/host-llvm-repo.sh && sudo bash tools/cloud/host/host-packages.sh` (the first adds
+   apt.llvm.org's repository where the release's archive has no llvm 21, as on Ubuntu 24.04).
 2. `scripts/vm-xnu-rebuild.sh`: applies `xnu-patches/`, builds the kernel and `kexts/`, and links the kernel collection
    (`/lib/firmware/xnu/kc.bin`) with Apple's kexts from macOS 27.2's kernelcache (`scripts/kclink`), when that is at
    `~/w/dvm/out/kc/kc27.bin`; without it no collection is linked. It comes from Apple's IPSW:
@@ -138,9 +278,9 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 6. GPU (optional, on the Mac): `gpu/venus/build-darwin.sh` builds the hosted Vulkan driver, `gpu/xnu-cpu-metal/` the
    Metal plugin (see its README).
 
-## Release downloads
+## Upstream release downloads
 
-Version tags publish `apple-kc-kit.tar.gz`, `XnuCpuMetal.bundle.tar.gz` and `SHA256SUMS` on
+Upstream version tags publish `apple-kc-kit.tar.gz`, `XnuCpuMetal.bundle.tar.gz` and `SHA256SUMS` on
 [GitHub Releases](https://github.com/AFK-surf/xnulinux/releases). Verify the two archives with
 `sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS` on macOS). See
 [the hosted service guide](docs/hosted-service.md#22-the-kernel-kit) for setup and the kit layout.
@@ -165,7 +305,8 @@ The Linux side and the XNU side are kept apart by license and meet only at FKI. 
 | `gpu/xnu-drm/` | GPL-2.0-only, MIT | `xnudrmd` (the Linux end of the DRM bridge) is GPL; the protocol header and `darwin/` (built into Mesa) are MIT |
 | `gpu/venus/` | GPL-2.0-only; patches MIT | Build scripts and tests; the patches to Mesa and virglrenderer are under their upstream license (MIT) |
 | `gpu/xnu-cpu-metal/patches/` | upstream's | Patches to Mesa (MIT) and metal2vulkan (GPL-2.0-or-later) |
-| `scripts/`, `tools/`, `tests/`, `docs/` | GPL-2.0-only | Build, disk, boot, debugging and test tools; documentation |
+| `tools/bench/firecracker/` | Apache-2.0 | Firecracker memory patches |
+| `scripts/`, other `tools/`, `tests/`, `docs/` | GPL-2.0-only | Build, disk, boot, debugging and test tools; documentation |
 
 `xnu.ko` is on the XNU side of the line: it runs XNU's code in its own address space, so it is APSL-2.0 like XNU, and
 Linux reports it as a non-GPL module (`MODULE_LICENSE("Proprietary")`, which taints the kernel as ZFS does). It must not

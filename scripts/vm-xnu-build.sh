@@ -2,21 +2,47 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Inside the arm64 Ubuntu VM: the DroidVM Linux toolchain (native compile, no Darling: the kernel build does not need it)
 # and the xnu-12377 kernel from source.
-set -ex
+# It installs nothing: tools/cloud/host/host-packages.sh does, and this checks that the tools it calls are there
+# ($LLVM21_DIR, /usr/lib/llvm-21 unless a test says otherwise). macOS-DroidVM is cloned into ~/w/dvm.tmp (one a previous
+# run left is removed first), checked out there at the commit tools/cloud/vm/build-disk-linux.lock pins (DROIDVM_COMMIT)
+# and only then moved to ~/w/dvm, so ~/w/dvm is never a clone whose checkout failed. An existing ~/w/dvm that is not a
+# git checkout stops it; one at another commit stops it unless DROIDVM_ALLOW_OTHER=1, and is never fetched into or
+# reset. VM_XNU_BUILD_STOP_AFTER=clone ends it there, =fetch right after the Command Line Tools fetch (for its test).
+# It can be run again after an interrupted or failed run: before the toolchain step, every git checkout under
+# ~/w/dvm/toolchains/linux-sources/ with changes to tracked files (its own cctools patch, made after that step) has its
+# tracked files reset (untracked files stay), so setup-env.py finds the pinned sources clean and the patch is made again.
+# The Command Line Tools fetch from Apple's CDN is tried up to 3 times, $FETCH_RETRY_SLEEP (default 10) seconds apart.
+set -e
 POC=$(cd "$(dirname "$0")/.." && pwd)
-export DEBIAN_FRONTEND=noninteractive
-if [ ! -x /usr/lib/llvm-21/bin/clang ]; then
-  wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
-  echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm21.list
-  sudo apt-get update -qq
-fi
-# p7zip-full is gone from Ubuntu 26.04 (no install candidate; 7zip provides 7z there): ask for it only where apt has it
-P7ZIP=; apt-cache policy p7zip-full 2>/dev/null | grep -q 'Candidate: [0-9]' && P7ZIP=p7zip-full
-sudo -E apt-get install -y -qq build-essential autoconf automake libtool pkg-config git python3 python3-yaml python3-packaging \
-  cmake ninja-build meson bison flex m4 unifdef tcsh pax libbsd-dev uuid-dev libssl-dev zlib1g-dev cpio xz-utils zstd llvm-21 clang-21 lld-21 \
-  libmd-dev linux-headers-$(uname -r) 7zip $P7ZIP >/dev/null
+for t in "${LLVM21_DIR:-/usr/lib/llvm-21}/bin/clang" git cmake ninja 7z python3; do
+  command -v "$t" >/dev/null || { echo "vm-xnu-build: $t is missing: run tools/cloud/host/host-packages.sh first" >&2; exit 2; }
+done
+[[ ${FETCH_RETRY_SLEEP:=10} =~ ^[0-9]+$ ]] ||
+  { echo "vm-xnu-build: FETCH_RETRY_SLEEP=$FETCH_RETRY_SLEEP is not a number of seconds" >&2; exit 2; }
+case ${VM_XNU_BUILD_STOP_AFTER:-} in
+  ''|clone|fetch) ;;
+  *) echo "vm-xnu-build: VM_XNU_BUILD_STOP_AFTER=$VM_XNU_BUILD_STOP_AFTER is not clone or fetch" >&2; exit 2;;
+esac
+L=$POC/tools/cloud/vm/build-disk-linux.lock
+DROIDVM_COMMIT=$(sed -n 's/^DROIDVM_COMMIT=//p' "$L" 2>/dev/null) || :
+[[ $DROIDVM_COMMIT =~ ^[0-9a-f]{40}$ ]] || { echo "vm-xnu-build: no DROIDVM_COMMIT of 40 hex digits in $L" >&2; exit 2; }
 mkdir -p ~/w && cd ~/w
-[ -d dvm ] || git clone -q https://github.com/Droid-VM/macOS-DroidVM dvm
+if [ ! -e dvm ]; then
+  rm -rf dvm.tmp
+  git clone -q https://github.com/Droid-VM/macOS-DroidVM dvm.tmp
+  git -C dvm.tmp checkout -q --detach "$DROIDVM_COMMIT"
+  mv -T dvm.tmp dvm
+else
+  [ -e dvm/.git ] && h=$(git -C dvm rev-parse HEAD 2>/dev/null) ||
+    { echo "vm-xnu-build: ~/w/dvm is not a git checkout with a commit (remove it to clone it again)" >&2; exit 1; }
+  if [ "$h" != "$DROIDVM_COMMIT" ]; then
+    [ "${DROIDVM_ALLOW_OTHER:-}" = 1 ] ||
+      { echo "vm-xnu-build: ~/w/dvm is at $h, the lock pins $DROIDVM_COMMIT (DROIDVM_ALLOW_OTHER=1 builds it anyway)" >&2; exit 1; }
+    echo "vm-xnu-build: warning: ~/w/dvm is at $h, not the pinned $DROIDVM_COMMIT; going on (DROIDVM_ALLOW_OTHER=1)" >&2
+  fi
+fi
+[ "${VM_XNU_BUILD_STOP_AFTER:-}" != clone ] || exit 0
+set -x
 cd dvm
 python3 - <<'PY'
 p='scripts/setup-env.py'; s=open(p).read()
@@ -44,11 +70,27 @@ patch_cctools() {
     grep -n -B3 'thread_state_data_t\[' "$T"
   done
 }
+for d in toolchains/linux-sources/*/; do
+  d=${d%/}
+  [ -e "$d/.git" ] && ! git -C "$d" diff --quiet || continue
+  echo "vm-xnu-build: $d was patched by an earlier run: tracked files reset" >&2
+  git -C "$d" checkout -q -- .
+done
 python3 scripts/setup-env.py toolchain --jobs 12
 patch_cctools
 # libclang_rt.cc_kext comes from the CLTools package (unpacked only; Darling is not needed for it)
 A=toolchains/linux/appleclang; mkdir -p $A
-python3 compat/xnu-linux/scripts/setup-appleclang.py fetch --directory $A
+fetch_clt() {	# Apple's CDN sometimes resets the connection
+  local k s
+  for k in 1 2 3; do
+    python3 compat/xnu-linux/scripts/setup-appleclang.py fetch --directory $A && return; s=$?
+    echo "vm-xnu-build: fetching the Command Line Tools failed (status $s), try $k of 3" >&2
+    [ $k = 3 ] || sleep "$FETCH_RETRY_SLEEP"
+  done
+  return $s
+}
+fetch_clt
+[ "${VM_XNU_BUILD_STOP_AFTER:-}" != fetch ] || exit 0
 [ -d $A/apple-tools ] || python3 compat/xnu-linux/scripts/setup-appleclang.py extract --directory $A
 ls $A/apple-tools/Library/Developer/CommandLineTools/usr/lib/clang/*/lib/darwin/ | grep cc_kext
 # the k27 tree first (setup-env's x12377 step makes it and runs its installhdrs at once), for decomment: it keeps getc()

@@ -17,7 +17,8 @@ static const void *host_bad;			/* a user address that faults */
 static void (*host_copying)(void);		/* what happens while the device copies a write's bytes in */
 static int runs;				/* wakeups made on a stack of Linux's: fki_linux_runs_ext's calls */
 static unsigned int events;			/* host events raised and not looked at yet */
-static int raised;				/* fki_event_raise's calls */
+static int raised;				/* fki_event_raise_s's calls */
+static unsigned int raised_slot;		/* the slot of the last one */
 static struct miscdevice *registered[8];
 static int nregistered;
 
@@ -40,7 +41,13 @@ void misc_deregister(struct miscdevice *m) { nregistered--; }
 #include "../../fki_chan.c"
 
 void fki_linux_runs_ext(void (*fn)(void *), void *arg) { runs++; fn(arg); }
-void fki_event_raise(unsigned int e) { __atomic_or_fetch(&events, e, __ATOMIC_SEQ_CST); __atomic_add_fetch(&raised, 1, __ATOMIC_SEQ_CST); }
+void fki_event_raise_s(unsigned int slot, unsigned int e)
+{
+	__atomic_store_n(&raised_slot, slot, __ATOMIC_SEQ_CST);
+	__atomic_or_fetch(&events, e, __ATOMIC_SEQ_CST);
+	__atomic_add_fetch(&raised, 1, __ATOMIC_SEQ_CST);
+}
+unsigned int fki_slots = 2;	/* slot 0 and one more: the channels of a slot are its own */
 
 static int bad;
 #define CK(ok, ...) do { if (!(ok)) { printf("test: "); printf(__VA_ARGS__); printf("\n"); bad = 1; } } while (0)
@@ -50,7 +57,7 @@ static struct inode ino;
 static struct file dev[FKI_CHANNELS];
 static int dev_open_as(struct file *f, unsigned int n, unsigned int flags)
 {
-	f->private_data = &chans[n].dev;	/* as misc_open() leaves it */
+	f->private_data = &chans[n].node[0].dev;	/* as misc_open() leaves it (n: slot 0's channel n, or slot 1's n - 2) */
 	f->f_flags = flags;
 	return chan_fops.open(&ino, f);
 }
@@ -90,14 +97,42 @@ static int is_seq(const unsigned char *b, unsigned long at, unsigned long n)
 
 static void c_devices(void)
 {
-	CK(nregistered == FKI_CHANNELS, "%d devices registered, not %d", nregistered, FKI_CHANNELS);
-	for (int n = 0; n < nregistered; n++) {
-		char name[32];
+	static const char *const names[] = { "xnu-chan0", "xnu-g0-chan0", "xnu-chan1", "xnu-g0-chan1", "xnu-g1-chan0", "xnu-g1-chan1" };
+	int want = (int)(sizeof(names) / sizeof(names[0]));
 
-		snprintf(name, sizeof(name), "xnu-chan%d", n);
-		CK(!strcmp(registered[n]->name, name) && registered[n]->mode == 0600 && registered[n]->fops == &chan_fops,
-		    "device %d is %s with mode %o", n, registered[n]->name, registered[n]->mode);
-	}
+	CK(nregistered == want, "%d devices registered, not %d", nregistered, want);
+	for (int n = 0; n < nregistered && n < want; n++)
+		CK(!strcmp(registered[n]->name, names[n]) && registered[n]->mode == 0600 && registered[n]->fops == &chan_fops,
+		    "device %d is %s with mode %o, not %s", n, registered[n]->name, registered[n]->mode, names[n]);
+}
+
+/* slot 1's channel 0 (chans[2]) beside slot 0's: its own bytes, its own events; slot 0's other device is the same channel */
+static void c_slots(void)
+{
+	struct file g1 = { 0 }, alias = { 0 };
+	char b[8];
+	unsigned long in, out;
+
+	CK(dev_open(0, 0) == 0, "slot 0's channel 0 does not open");
+	alias.private_data = &chans[0].node[1].dev;
+	CK(chan_fops.open(&ino, &alias) == -EBUSY, "/dev/xnu-g0-chan0 opens beside /dev/xnu-chan0: not the same channel");
+	dev_close(0);
+	alias.private_data = &chans[0].node[1].dev;
+	CK(chan_fops.open(&ino, &alias) == 0, "/dev/xnu-g0-chan0 does not open alone");
+	chan_fops.release(&ino, &alias);
+	CK(fki_chan_open_s(2, 0) == -ENODEV && fki_chan_write_s(2, 0, "x", 1) == -ENODEV, "a slot beyond slots= has channels");
+	CK(dev_open_as(&g1, 2, 0) == 0 && fki_chan_open_s(1, 0) == 0, "slot 1's channel 0 does not open");
+	quiet();
+	CK(fki_chan_write_s(1, 0, "g1", 2) == 2, "slot 1's foreign write");
+	CK(chan_fops.read(&g1, b, sizeof(b), 0) == 2 && !memcmp(b, "g1", 2), "slot 1's device does not read slot 1's bytes");
+	CK(fki_chan_state(0, &in, &out) == 0 && fki_chan_read(0, b, 1) == -EBADF, "slot 0's channel 0 saw slot 1's");
+	CK(chan_fops.write(&g1, "up", 2, 0) == 2 && raised_slot == 1 && took_events() == FKI_EVENT_CHAN(0),
+	   "slot 1's device write: event for slot %u", raised_slot);
+	CK(fki_chan_read_s(1, 0, b, sizeof(b)) == 2 && !memcmp(b, "up", 2), "slot 1's foreign read");
+	chan_fops.release(&ino, &g1);
+	fki_chan_close_s(1, 0);
+	CK(chans[2].state == 0, "slot 1's channel 0: state %#x with both ends closed", chans[2].state);
+	quiet();
 }
 
 static void c_one_open(void)
@@ -503,7 +538,8 @@ static void c_flow(void)
 }
 
 static const struct { const char *what; void (*run)(void); } cases[] = {
-	{ "the devices: /dev/xnu-chan0 and /dev/xnu-chan1, root's", c_devices },
+	{ "the devices: /dev/xnu-chan0 and /dev/xnu-chan1 (also /dev/xnu-g0-chan<n>), slot 1's /dev/xnu-g1-chan<n>, root's", c_devices },
+	{ "guest slots: slot 1's channel is its own (bytes, events); slot 0's two devices are one channel", c_slots },
 	{ "one open of each end at a time: -EBUSY for another", c_one_open },
 	{ "bytes each way in pieces of any size, in order, round the ring", c_stream },
 	{ "a full ring takes the part that fits, then nothing (the device: -EAGAIN, the foreign kernel: 0)", c_full },

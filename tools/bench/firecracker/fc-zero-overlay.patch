@@ -1,0 +1,83 @@
+--- a/src/vmm/src/vstate/memory.rs
++++ b/src/vmm/src/vstate/memory.rs
+@@ -980,13 +980,78 @@
+         return Err(MemoryError::OffsetTooLarge);
+     }
+ 
+-    create(
++    let out = create(
+         regions.into_iter(),
+         libc::MAP_PRIVATE,
+         Some(file),
+         track_dirty_pages,
+         huge_pages.madvise_flags(),
+-    )
++    )?;
++    zero_overlay(&out);
++    Ok(out)
++}
++
++/// Zero-range overlay: after a File restore, the 2 MiB-aligned ranges of the memory file listed in
++/// FC_ZERO_RANGES (a text file, one "<file offset> <length>" in bytes per line, computed offline: all-zero 2 MiB blocks
++/// away from non-zero data) are replaced by private anonymous memory with MADV_HUGEPAGE: reading there costs nothing
++/// (zero page), and a first write gets a 2 MiB transparent huge page instead of a 4 KiB copy of a file page.
++/// Every other byte stays the shared MAP_PRIVATE file mapping. No FC_ZERO_RANGES: unchanged behaviour.
++fn zero_overlay(regions: &[GuestRegionMmap]) {
++    let Ok(path) = std::env::var("FC_ZERO_RANGES") else {
++        return;
++    };
++    let text = std::fs::read_to_string(&path).expect("FC_ZERO_RANGES: cannot read the list");
++    let two_mib: u64 = 2 << 20;
++    let mut ranges: Vec<(u64, u64)> = Vec::new();
++    for line in text.lines() {
++        let v: Vec<u64> = line.split_whitespace().filter_map(|x| x.parse().ok()).collect();
++        if v.len() == 2 && v[1] > 0 && v[0] % two_mib == 0 && v[1] % two_mib == 0 {
++            ranges.push((v[0], v[1]));
++        }
++    }
++    let (mut done, mut file_off, mut misaligned) = (0u64, 0u64, 0u64);
++    for r in regions {
++        let (rs, rl) = (file_off, r.size() as u64);
++        if (r.as_ptr() as u64) % two_mib != 0 {
++            misaligned += 1;
++        }
++        for &(o, l) in &ranges {
++            let s = o.max(rs);
++            let e = o.saturating_add(l).min(rs + rl);
++            if s >= e {
++                continue;
++            }
++            let n = u64_to_usize(e - s);
++            // SAFETY: [s, e) lies inside this region's file range, so host..host+n is inside its mapping;
++            // MAP_FIXED replaces exactly that range (the flags discard_range uses after a File restore).
++            let host = unsafe { r.as_ptr().add(u64_to_usize(s - rs)) };
++            // SAFETY: see above.
++            let ret = unsafe {
++                libc::mmap(
++                    host.cast(),
++                    n,
++                    libc::PROT_READ | libc::PROT_WRITE,
++                    libc::MAP_FIXED | libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_NORESERVE,
++                    -1,
++                    0,
++                )
++            };
++            if ret == libc::MAP_FAILED {
++                panic!("zero_overlay: mmap failed: {:?}", std::io::Error::last_os_error());
++            }
++            // SAFETY: the range was just mapped.
++            let _ = unsafe { libc::madvise(host.cast(), n, libc::MADV_HUGEPAGE) };
++            done += n as u64;
++        }
++        file_off += rl;
++    }
++    eprintln!(
++        "zero_overlay: {} MiB in {} listed ranges ({}) replaced by anonymous MADV_HUGEPAGE memory; regions not 2 MiB-aligned on the host: {}",
++        done >> 20,
++        ranges.len(),
++        path,
++        misaligned
++    );
+ }
+ 
+ /// Defines the interface for snapshotting memory.

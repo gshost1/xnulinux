@@ -1,0 +1,105 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# In the hosted macOS, as root, once at each boot (launchd job org.xnulinux.session): the kind of session this boot is.
+#
+# One system disk serves both kinds, and the host chose when it loaded xnu.ko. With a display (fb_width, fb_height) the
+# kernel has a boot framebuffer and XnuDisplay starts on it; without one XnuDisplay's start fails, and no display
+# service is there at all (kexts/XnuDisplay). The disk is made with WindowServer and loginwindow disabled and the user
+# (uid 501) without a password (scripts/mk-macvm-disk.sh, PREBUILT=1).
+#
+#   no display   is as the disk was made. Should this disk have booted with a display before, what that boot left is
+#                taken back first: WindowServer and loginwindow are disabled again (and taken out, where launchd has
+#                loaded them from that boot's enabling), and /etc/kcpassword and the automatic login are removed.
+#                xnu-agentd is started in the user's own launchd domain (user/501), where its commands have the
+#                user's Mach bootstrap without a login.
+#   a display    the user gets a password made here from the kernel's random bytes, which only automatic login is told
+#                (/etc/kcpassword): the disk has none that another instance of it shares, and the login keychain is
+#                made new with this one. Developer mode and UI automation are allowed without a prompt, WindowServer
+#                and loginwindow are enabled and started, and loginwindow logs the user in. launchd then starts
+#                xnu-agentd in that login session (/Library/LaunchAgents/org.xnulinux.agentd.gui.plist: Aqua), where
+#                its commands reach the window server.
+# A boot with a display after another one (the same instance, started again) keeps its password and what it enabled;
+# after a boot without one it starts over, with a new password. The user's login keychain and local items go with the
+# old password (no one knows it any more, and they could not be opened): automatic login makes them new. A keychain the
+# user made beside them has a password of its own, and stays.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+UID_USER=501
+AGENT=/usr/local/share/xnulinux/org.xnulinux.agentd.tui.plist
+KCPASSWORD=/etc/kcpassword
+LOGIN=/Library/Preferences/com.apple.loginwindow
+say() { echo "xnulinux-session: $*"; }
+
+# The display's provider (AppleParavirtGPU) is there at every boot; the display is its client. Its line in the registry
+# says "busy 0" once no match of its clients is in progress: the display has then started, or failed to, for good.
+# Whether it is there is read from the answer that said so, not asked again: an ioreg that failed then would read as
+# "no display", and take a boot with one back.
+provider() { ioreg -r -c AppleParavirtGPU -d 2 -w 0; }
+n=0
+until reg=$(provider) && printf '%s\n' "$reg" | grep -q '<class AppleParavirtGPU,.* busy 0 '; do
+  n=$((n + 1))
+  [ $n -lt 300 ] || { say "the display's provider did not come up: no session"; exit 1; }
+  sleep 0.2
+done
+if ! printf '%s\n' "$reg" | grep -q '<class AppleParavirtDisplay,'; then
+  for s in com.apple.WindowServer com.apple.loginwindow; do
+    launchctl disable "system/$s"
+    ! launchctl print "system/$s" >/dev/null 2>&1 || launchctl bootout "system/$s"
+  done
+  rm -f "$KCPASSWORD"
+  for k in autoLoginUser autoLoginUserUID; do
+    ! defaults read "$LOGIN" $k >/dev/null 2>&1 || defaults delete "$LOGIN" $k
+  done
+  say "no display: no window server, no automatic login; xnu-agentd in user/$UID_USER"
+  launchctl bootstrap "user/$UID_USER" "$AGENT"
+  exit 0
+fi
+
+# loginwindow's /etc/kcpassword: the password and a 0 byte, padded with 0 bytes to a multiple of 12, each byte XORed with
+# the next of its key's eleven
+key() { shift $(($1 % 11 + 1)); echo "$1"; }	# key INDEX: that byte of the key, which repeats
+kcpassword() {
+  # shellcheck disable=SC2046 # one argument per byte: the split is the point
+  set -- $(printf '%s' "$1" | od -An -v -tu1)
+  pad=$((12 - $# % 12)); while [ $pad -gt 0 ]; do set -- "$@" 0; pad=$((pad - 1)); done
+  i=0
+  for b; do
+    printf "\\$(printf %03o $((b ^ $(key $i 125 137 82 35 210 188 221 234 163 185 31))))"
+    i=$((i + 1))
+  done
+}
+NAME=$(dscl . -search /Users UniqueID "$UID_USER" | awk 'NR == 1 { print $1 }')
+[ -n "$NAME" ] || { say "no user with uid $UID_USER"; exit 1; }
+if [ ! -s "$KCPASSWORD" ]; then
+  pw=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')	# 192 random bits, as 48 hexadecimal digits
+  [ ${#pw} = 48 ] || { say "no random password"; exit 1; }
+  # The home directory, as dscl prints it: after the key on its line, or, a value with a space in it, on the next line
+  # after one space. Anything else, "/" too, is no directory to remove from.
+  home=$(dscl . -read "/Users/$NAME" NFSHomeDirectory) || { say "no home directory of $NAME: dscl failed"; exit 1; }
+  HOME_DIR=$(printf '%s\n' "$home" | sed -n -e 's/^NFSHomeDirectory: //p' -e '/^NFSHomeDirectory:$/{n;s/^ //p;}')
+  case $HOME_DIR in /?*) ;; *) say "no home directory of $NAME: dscl says '$home'"; exit 1;; esac
+  # What a password before this one left, by its whole name and nothing that only begins like it: the login keychain,
+  # and the local items, a directory named by the machine's UUID. As the user: the directory is the user's own, and
+  # what it or a link in its place leads to is nothing that root is to remove.
+  KEYCHAINS=$HOME_DIR/Library/Keychains
+  [ ! -d "$KEYCHAINS" ] || sudo -n -u "#$UID_USER" /bin/sh -c 'set -e; cd "$1"; h="[0-9A-Fa-f]"; h=$h$h$h$h
+    rm -f ./login.keychain-db
+    for d in ./$h$h-$h-$h-$h-$h$h$h; do [ ! -d "$d" ] || rm -rf "$d"; done' sh "$KEYCHAINS"
+  dscl . -passwd "/Users/$NAME" "$pw"
+  (umask 077; kcpassword "$pw" > "$KCPASSWORD.new")
+  mv -f "$KCPASSWORD.new" "$KCPASSWORD"
+  say "a display: $NAME logs in automatically, with a password made for this instance"
+else
+  say "a display: $NAME logs in automatically, as at this instance's first boot"
+fi
+# said at every boot with a display, not only with the password: a boot stopped after /etc/kcpassword was written is
+# finished by the next one
+defaults write "$LOGIN" autoLoginUser -string "$NAME"
+defaults write "$LOGIN" autoLoginUserUID -int "$UID_USER"
+DevToolsSecurity -enable
+if command -v automationmodetool >/dev/null; then automationmodetool enable-automationmode-without-authentication; fi
+for s in com.apple.WindowServer com.apple.loginwindow; do
+  launchctl enable "system/$s"
+  # (enabled at an earlier boot, launchd has loaded it already)
+  launchctl print "system/$s" >/dev/null 2>&1 || launchctl bootstrap system "/System/Library/LaunchDaemons/$s.plist"
+done

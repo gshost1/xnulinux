@@ -1,0 +1,877 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""xnu-ci: run commands, test shards and shells on xnu-runnerd's warm macOS slots (scripts/xnu-runnerd --mode pool).
+
+  xnu-ci run   [--profile headless|desktop|ios-sim] [--cache] [--mount DIR] [--workspace] [--artifacts GLOB]...
+               [--out DIR] [--timeout S] [-e K=V]... -- CMD...
+  xnu-ci shard --slots N [--profile P] (--manifest FILE | --discover CMD | --tests ID...) [--timings FILE]
+               [--strategy auto|lpt|rr] [--junit OUT.xml] [--summary OUT.json] [--out DIR] [--plan-only] -- TEMPLATE
+  xnu-ci shell [--profile P]
+  xnu-ci status [--json]
+  xnu-ci bench [--iterations N] [--slots N] [--tests N] [--test-seconds S] [--profiles headless,desktop] [--json OUT]
+
+The control socket is --socket, else $XNU_CI_SOCKET, else /run/xnu-runnerd/ctl.sock. A lease lasts as long as this
+command's connection: when xnu-ci ends (or is killed), its slot is released and reset.
+
+run: CMD runs in the lease's own work directory ($XNU_CI_WORK) through the slot's transport (xnu-broker, or SSH).
+  One CMD argument is a shell command line; several are quoted as they are. --mount DIR copies DIR into the guest
+  (tar over the transport) and runs CMD there; --workspace mounts the host's NFS workspace (xnu-mount-workspace);
+  --cache adds the cache plane's environment (ci-v4-cache-setup.sh). Exit status: CMD's.
+
+shard: the tests (one ID per line, optionally "ID<TAB>SECONDS"; or JSON {ID: SECONDS}) are split over up to N slots:
+  LPT (longest first onto the least-loaded shard) when there are timings, round-robin otherwise; the split depends only
+  on the tests, their timings and N. TEMPLATE is a shell command line with {tests} (quoted IDs), {tests_csv} (all
+  of them as one quoted word), {tests_file} (a file of IDs in the guest), {shard}, {shards}, {junit} (where a JUnit XML
+  report may be written). A test ID is never empty and has no line break or NUL in it.
+  Every shard runs at once on its own slot; the result is a summary (JSON), a merged JUnit file, a log per shard and,
+  for each failed shard, xnu-runnerd's forensics directory. Exit status: 0 when every shard passed, else 1.
+  The summary's "timings" (from the shards' JUnit reports) can be fed back as --timings.
+"""
+
+import argparse
+import base64
+import collections
+import contextlib
+import io
+import json
+import os
+import re
+import shlex
+import socket
+import statistics
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import xnu_exec_client as xe  # noqa: E402
+
+DEFAULT_SOCKET = "/run/xnu-runnerd/ctl.sock"
+# what xnu-ci takes from the guest into the host's memory and disk, at most (the job in the guest is the PR's)
+JUNIT_MAX = 64 << 20
+ARTIFACTS_MAX = 256 << 20
+DISCOVER_MAX = 16 << 20
+
+
+class TooBig(Exception):
+    pass
+mono = time.monotonic
+
+
+class CtlError(Exception):
+    pass
+
+
+class Ctl:
+    """One connection to xnu-runnerd: at most one lease, held until release or close."""
+
+    def __init__(self, path, timeout=None):
+        self.path = path
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.s.connect(path)
+        except OSError as e:
+            raise CtlError(f"cannot reach xnu-runnerd at {path}: {e.strerror or e}") from None
+        self.f = self.s.makefile("rb")
+        self.lease = None
+        self.ended_by = None   # the last exec's: which limit of the lease cut it (job_timeout, guest_max_age)
+
+    def _send(self, obj):
+        self.s.sendall((json.dumps(obj) + "\n").encode())
+
+    def _recv(self):
+        line = self.f.readline()
+        if not line:
+            raise CtlError("xnu-runnerd closed the connection")
+        return json.loads(line)
+
+    def call(self, obj):
+        self._send(obj)
+        r = self._recv()
+        if not r.get("ok"):
+            raise CtlError(r.get("error") or "error")
+        return r
+
+    def acquire(self, profile="headless", timeout=300, job=None, repo=None, cache=False, need_s=None):
+        req = {"op": "acquire", "profile": profile, "timeout": timeout, "job": job, "repo": repo, "cache": cache}
+        if need_s is not None:
+            req["need_s"] = need_s
+        r = self.call(req)
+        self.lease = r["lease"]
+        return self.lease
+
+    def exec(self, script, env=None, stdin=None, timeout=0, on_out=None, args=(), workspace=False):
+        req = {"op": "exec", "script": script, "env": env or {}, "timeout": timeout, "args": list(args),
+               "workspace": workspace}
+        if stdin is not None:
+            req["stdin_b64"] = base64.b64encode(stdin).decode()
+        self._send(req)
+        while True:
+            m = self._recv()
+            if m.get("ev") == "out":
+                if on_out:
+                    on_out(m["fd"], base64.b64decode(m["b64"]))
+            elif m.get("ev") == "exit":
+                self.ended_by = m.get("ended_by")
+                return m["rc"], m.get("reason"), m.get("elapsed")
+            elif not m.get("ok", True):
+                raise CtlError(m.get("error") or "exec failed")
+
+    def capture(self, script, limit=None, **kw):
+        """rc, stdout, stderr; with limit, TooBig once stdout passes it (what follows is not kept: the guest cannot
+        fill the host's memory). stderr keeps its first 64 KiB."""
+        out = bytearray()
+        err = bytearray()
+        over = [False]
+
+        def take(fd, b):
+            if fd == 1:
+                if limit is not None and len(out) + len(b) > limit:
+                    over[0] = True
+                elif not over[0]:
+                    out.extend(b)
+            elif len(err) < 65536:
+                err.extend(b[:65536 - len(err)])
+        rc, why, dt = self.exec(script, on_out=take, **kw)
+        if over[0]:
+            raise TooBig(f"more than {limit} bytes of output")
+        return rc, bytes(out), bytes(err)
+
+    def release(self, status="ok", collect=None):
+        if not self.lease:
+            return None
+        r = self.call({"op": "release", "status": status, "collect": collect})
+        self.lease = None
+        return r.get("forensics")
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.s.close()
+
+
+def socket_path(a):
+    return a.socket or os.environ.get("XNU_CI_SOCKET") or DEFAULT_SOCKET
+
+
+def stream_to(fobj_out, fobj_err=None, log=None):
+    lock = threading.Lock()
+
+    def out(fd, b):
+        with lock:
+            if log:
+                log.write(b)
+                log.flush()
+            f = fobj_out if fd == 1 or fobj_err is None else fobj_err
+            if f is not None:
+                f.write(b)
+                f.flush()
+    return out
+
+
+def push_dir(ctl, src, dest_rel):
+    """Copies the host directory src into $XNU_CI_WORK/dest_rel (tar over the transport)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        t.add(src, arcname=".")
+    q = shlex.quote(dest_rel)
+    rc, out, err = ctl.capture(f'mkdir -p -- {q} && tar -xf - -C {q}', stdin=buf.getvalue(), timeout=600)
+    if rc:
+        raise CtlError(f"copying {src} into the guest failed rc={rc}: {err.decode(errors='replace')[:300]}")
+    return len(buf.getvalue())
+
+
+def pull_artifacts(ctl, globs, dest, cwd="."):
+    """Files matching the globs (relative to cwd in the guest) to dest; returns their names."""
+    if not globs:
+        return []
+    pats = " ".join(shlex.quote(g) for g in globs)
+    script = (f'cd {shlex.quote(cwd)} 2>/dev/null || exit 0; shopt -s globstar nullglob 2>/dev/null; set --; '
+              f'for p in {pats}; do for f in $p; do [ -e "$f" ] && set -- "$@" "$f"; done; done; '
+              '[ "$#" -gt 0 ] && tar -cf - -- "$@"; exit 0')
+    try:
+        rc, out, _ = ctl.capture(script, timeout=600, limit=ARTIFACTS_MAX)
+    except TooBig as e:
+        raise CtlError(f"artifacts: {e} (at most {ARTIFACTS_MAX >> 20} MiB)") from None
+    if rc or not out:
+        return []
+    os.makedirs(dest, exist_ok=True)
+    names = []
+    with tarfile.open(fileobj=io.BytesIO(out), mode="r") as t:
+        for m in t.getmembers():
+            if m.issym() or m.islnk() or m.name.startswith("/") or ".." in m.name.split("/"):
+                continue
+            if sys.version_info >= (3, 12):
+                t.extract(m, dest, filter="data")
+            else:
+                t.extract(m, dest)
+            if m.isfile():
+                names.append(m.name)
+    return names
+
+
+def command_line(argv):
+    if not argv:
+        raise SystemExit("xnu-ci: a command is required after --")
+    return argv[0] if len(argv) == 1 else " ".join(shlex.quote(x) for x in argv)
+
+
+def parse_env(pairs):
+    env = {}
+    for kv in pairs or ():
+        k, sep, v = kv.partition("=")
+        if not sep or not k:
+            raise SystemExit(f"xnu-ci: -e {kv!r}: NAME=value")
+        env[k] = v
+    return env
+
+
+# --------------------------------------------------------------------------- run
+
+def cmd_run(a):
+    ctl = Ctl(socket_path(a))
+    t0 = mono()
+    status = "failed"
+    rc = 1
+    try:
+        lease = ctl.acquire(a.profile, a.acquire_timeout, job=a.job or "xnu-ci run", repo=a.repo, cache=a.cache,
+                            need_s=a.expect)
+        pickup = mono() - t0
+        if a.verbose:
+            print(f"xnu-ci: lease {lease['lease']} slot {lease['slot']} ({lease['profile']}, "
+                  f"{lease.get('transport')}) in {pickup:.3f}s", file=sys.stderr)
+        cwd = "."
+        if a.mount:
+            name = os.path.basename(os.path.abspath(a.mount)) or "mount"
+            n = push_dir(ctl, a.mount, f"mnt/{name}")
+            cwd = f"mnt/{name}"
+            if a.verbose:
+                print(f"xnu-ci: copied {a.mount} ({n} bytes) to $XNU_CI_WORK/{cwd}", file=sys.stderr)
+        script = f'cd {shlex.quote(cwd)} || exit 127\n{command_line(a.command)}'
+        rc, why, dt = ctl.exec(script, env=parse_env(a.env), timeout=a.timeout,
+                               on_out=stream_to(sys.stdout.buffer, sys.stderr.buffer), workspace=a.workspace)
+        if why == "timeout":
+            limit = ("the guest reached its age limit (--guest-max-age); run it again, it gets a fresh guest"
+                     if ctl.ended_by == "guest_max_age" else "the job timeout")
+            print(f"xnu-ci: job cut after {dt:.0f}s: {limit}", file=sys.stderr)
+        if a.artifacts:
+            names = pull_artifacts(ctl, a.artifacts, a.out or "xnu-ci-artifacts", cwd)
+            if a.verbose:
+                print(f"xnu-ci: {len(names)} artifact(s) in {a.out or 'xnu-ci-artifacts'}", file=sys.stderr)
+        status = "ok" if rc == 0 else ("timeout" if why == "timeout" else "failed")
+        if a.verbose:
+            print(f"xnu-ci: rc={rc} exec {dt:.3f}s total {mono() - t0:.3f}s", file=sys.stderr)
+        return rc
+    finally:
+        with contextlib.suppress(Exception):
+            f = ctl.release(status)
+            if f:
+                print(f"xnu-ci: forensics in {f}", file=sys.stderr)
+        ctl.close()
+
+
+# --------------------------------------------------------------------------- shard
+
+def load_tests(a, ctl=None):
+    """[(id, seconds or None)] in input order."""
+    tests = []
+    if a.tests:
+        tests = [(t, None) for t in a.tests]
+    elif a.manifest:
+        with open(a.manifest) as f:
+            text = f.read()
+        tests = parse_test_list(text)
+    elif a.discover:
+        if a.discover_local or ctl is None:
+            out = subprocess.run(a.discover, shell=True, stdout=subprocess.PIPE, check=True).stdout
+        else:
+            rc, out, err = ctl.capture(a.discover, timeout=600, limit=DISCOVER_MAX)
+            if rc:
+                raise CtlError(f"--discover failed rc={rc}: {err.decode(errors='replace')[:300]}")
+        tests = parse_test_list(out.decode())
+    if a.timings:
+        with open(a.timings) as f:
+            tm = json.load(f)
+        tm = tm.get("timings", tm)
+        idx = timing_index(tm)
+        tests = [(t, tm[t] if t in tm else idx.get(t, w)) for t, w in tests]
+    seen = set()
+    uniq = []
+    for t, w in tests:
+        check_test_id(t)
+        if t not in seen:
+            seen.add(t)
+            uniq.append((t, w))
+    return uniq
+
+
+def timing_index(tm):
+    """A summary's timings are keyed CLASSNAME.NAME (its JUnit reports'), while the IDs a runner is given are often the
+    names alone: each key under every ending after a dot; an ending two keys share says nothing and is left out."""
+    idx, shared = {}, set()
+    for k, v in tm.items():
+        for i, ch in enumerate(k):
+            if ch == ".":
+                e = k[i + 1:]
+                if e in idx:
+                    shared.add(e)
+                idx[e] = v
+    for e in shared:
+        del idx[e]
+    return idx
+
+
+def check_test_id(t):
+    """A test ID is one line of the guest's test list and one argument of its command: never empty, never a line
+    break or a NUL (it would be two tests, or cut short), and not to be read as an option of the runner."""
+    if not t or "\n" in t or "\r" in t or "\0" in t:
+        raise SystemExit(f"xnu-ci shard: test ID {t!r}: empty, or a line break or NUL in it")
+
+
+def parse_test_list(text):
+    s = text.strip()
+    if s.startswith("{") or s.startswith("["):
+        d = json.loads(s)
+        if isinstance(d, dict):
+            d = d.get("timings", d)
+            return [(str(k), float(v) if v is not None else None) for k, v in d.items()]
+        return [(str(x), None) if not isinstance(x, (list, tuple)) else (str(x[0]), float(x[1])) for x in d]
+    out = []
+    for line in s.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t") if "\t" in line else line.rsplit(None, 1)
+        if len(parts) == 2:
+            try:
+                out.append((parts[0].strip(), float(parts[1])))
+                continue
+            except ValueError:
+                pass
+        out.append((line, None))
+    return out
+
+
+def plan_shards(tests, n, strategy="auto"):
+    """Deterministic split: [[ids...], ...] of len min(n, len(tests)), and each shard's estimated seconds."""
+    n = max(1, min(n, len(tests)))
+    known = [w for _, w in tests if w is not None]
+    if strategy == "auto":
+        strategy = "lpt" if known else "rr"
+    default = statistics.median(known) if known else 1.0
+    shards = [[] for _ in range(n)]
+    load = [0.0] * n
+    if strategy == "rr":
+        for i, (t, w) in enumerate(tests):
+            shards[i % n].append(t)
+            load[i % n] += w if w is not None else default
+    elif strategy == "lpt":
+        order = sorted(tests, key=lambda tw: (-(tw[1] if tw[1] is not None else default), tw[0]))
+        for t, w in order:
+            k = min(range(n), key=lambda i: (load[i], i))
+            shards[k].append(t)
+            load[k] += w if w is not None else default
+    else:
+        raise ValueError(f"strategy {strategy}")
+    return shards, [round(x, 3) for x in load], strategy
+
+
+PLACEHOLDER = re.compile(r"\{(tests|tests_csv|tests_file|shard|shards|junit)\}")
+
+
+def render(template, ids, shard, shards, tests_file, junit):
+    """One pass: what a test ID brings in ("{junit}" in a name) is never taken for a placeholder; every value is one
+    shell word ({tests} one per ID, {tests_csv} one for all; {tests_file} and {junit} are $XNU_CI_WORK paths)."""
+    vals = {"tests": " ".join(shlex.quote(t) for t in ids), "tests_csv": shlex.quote(",".join(ids)),
+            "tests_file": tests_file, "shard": str(shard), "shards": str(shards), "junit": junit}
+    return PLACEHOLDER.sub(lambda m: vals[m.group(1)], template)
+
+
+# XML 1.0 has no place for most control characters (nor lone surrogates); a test name or an error message may
+XML_BAD = re.compile("[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def xml_clean(text):
+    return XML_BAD.sub(lambda m: f"\\x{ord(m.group()):02x}", text) if text else text
+
+
+def xml_sanitize(root):
+    for el in root.iter():
+        for k, v in list(el.attrib.items()):
+            el.set(k, xml_clean(v))
+        el.text = xml_clean(el.text)
+        el.tail = xml_clean(el.tail)
+    return root
+
+
+def junit_suites(xml_bytes):
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return []
+    if root.tag == "testsuite":
+        return [root]
+    return list(root.iter("testsuite"))
+
+
+def run_shard(a, k, ids, nshards, template, outdir, results, acquired):
+    """One shard, on its own connection and lease."""
+    r = {"shard": k, "tests": ids, "rc": None, "status": "error", "slot": None, "pickup_s": None, "exec_s": None,
+         "log": os.path.join(outdir, f"shard-{k}.log"), "junit": None, "forensics": None, "artifacts": []}
+    results[k] = r
+    ctl = None
+    try:
+        ctl = Ctl(socket_path(a))
+        t0 = mono()
+        lease = ctl.acquire(a.profile, a.acquire_timeout, job=f"xnu-ci shard {k}/{nshards}", repo=a.repo,
+                            cache=a.cache)
+        r["pickup_s"] = round(mono() - t0, 4)
+        r["slot"] = lease["slot"]
+        r["transport"] = lease.get("transport")
+        acquired.set()
+        cwd = "."
+        if a.mount:
+            name = os.path.basename(os.path.abspath(a.mount)) or "mount"
+            push_dir(ctl, a.mount, f"mnt/{name}")
+            cwd = f"mnt/{name}"
+        tests_file = f"$XNU_CI_WORK/tests-{k}.txt"
+        junit = f"$XNU_CI_WORK/junit-{k}.xml"
+        rc, _, err = ctl.capture(f'cat > "{tests_file}"', stdin=("\n".join(ids) + "\n").encode(), timeout=60)
+        if rc:
+            raise CtlError(f"writing the test list failed: {err.decode(errors='replace')[:200]}")
+        cmd = render(template, ids, k, nshards, tests_file, junit)
+        env = dict(parse_env(a.env), XNU_CI_SHARD=str(k), XNU_CI_SHARDS=str(nshards), XNU_CI_JUNIT=junit)
+        with open(r["log"], "wb") as log:
+            t1 = mono()
+            rc, why, _ = ctl.exec(f'cd {shlex.quote(cwd)} || exit 127\n{cmd}', env=env, timeout=a.timeout,
+                                  on_out=stream_to(None, None, log), workspace=a.workspace)
+            r["exec_s"] = round(mono() - t1, 4)
+        r["rc"] = rc
+        r["status"] = "ok" if rc == 0 else ("timeout" if why == "timeout" else "failed")
+        try:
+            jrc, jout, _ = ctl.capture(f'cat "{junit}" 2>/dev/null', timeout=60, limit=JUNIT_MAX)
+        except TooBig:
+            jrc, jout = 1, b""
+            r["junit_error"] = f"its JUnit report is over {JUNIT_MAX >> 20} MiB: not taken"
+        if jrc == 0 and jout.strip():
+            p = os.path.join(outdir, f"junit-{k}.xml")
+            with open(p, "wb") as f:
+                f.write(jout)
+            r["junit"] = p
+        if a.artifacts:
+            r["artifacts"] = pull_artifacts(ctl, a.artifacts, os.path.join(outdir, f"artifacts-{k}"), cwd)
+    except Exception as e:
+        r["error"] = f"{type(e).__name__}: {e}"
+        acquired.set()
+    finally:
+        if ctl:
+            with contextlib.suppress(Exception):
+                r["forensics"] = ctl.release("ok" if r["status"] == "ok" else r["status"])
+            ctl.close()
+
+
+def merge_junit(results, nshards):
+    suites = ET.Element("testsuites")
+    tot = fail = 0
+    tsum = 0.0
+    timings = {}
+    for r in results:
+        if r is None:
+            continue
+        got = []
+        if r.get("junit"):
+            with open(r["junit"], "rb") as f:
+                got = junit_suites(f.read())
+        if got and r["status"] != "ok":
+            # it stopped early (timeout, lost) or failed outside its tests: what its report has is not all it was to
+            # run, so the merged report says so with a failing case of its own
+            s = ET.SubElement(suites, "testsuite", name=f"xnu-ci shard {r['shard']}/{nshards}", tests="1",
+                              failures="1", time=str(r.get("exec_s") or 0))
+            tc = ET.SubElement(s, "testcase", name=f"shard {r['shard']} ({r['status']})",
+                               classname=f"shard{r['shard']}")
+            f = ET.SubElement(tc, "failure", message=f"shard {r['shard']} {r['status']} rc={r['rc']}")
+            f.text = r.get("error") or f"see {r['log']}; the tests it did not report did not run"
+            tot += 1
+            fail += 1
+        if got:
+            for s in got:
+                s.set("name", f"{s.get('name', 'suite')} [shard {r['shard']}/{nshards}]")
+                for tc in s.iter("testcase"):
+                    tid = tc.get("name")
+                    if tc.get("classname"):
+                        tid = f"{tc.get('classname')}.{tid}"
+                    with contextlib.suppress(TypeError, ValueError):
+                        timings[tid] = float(tc.get("time"))
+                    tot += 1
+                    if tc.find("failure") is not None or tc.find("error") is not None:
+                        fail += 1
+                with contextlib.suppress(TypeError, ValueError):
+                    tsum += float(s.get("time") or 0)
+                suites.append(s)
+            continue
+        s = ET.SubElement(suites, "testsuite", name=f"xnu-ci shard {r['shard']}/{nshards}",
+                          tests=str(len(r["tests"])), time=str(r.get("exec_s") or 0))
+        nf = 0
+        for t in r["tests"]:
+            tc = ET.SubElement(s, "testcase", name=t, classname=f"shard{r['shard']}")
+            tot += 1
+            if r["status"] != "ok":
+                f = ET.SubElement(tc, "failure", message=f"shard {r['shard']} {r['status']} rc={r['rc']}")
+                f.text = r.get("error") or f"see {r['log']}"
+                nf += 1
+        fail += nf
+        s.set("failures", str(nf))
+        tsum += r.get("exec_s") or 0
+    suites.set("tests", str(tot))
+    suites.set("failures", str(fail))
+    suites.set("time", f"{tsum:.3f}")
+    return suites, timings
+
+
+def cmd_shard(a):
+    template = command_line(a.command)
+    outdir = a.out or "xnu-ci-shards"
+    os.makedirs(outdir, exist_ok=True)
+    for path in (a.junit, a.summary):   # (before any shard runs: its results are not lost to a missing directory)
+        if path:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    ctl0 = None
+    try:
+        if a.discover and not a.discover_local:
+            ctl0 = Ctl(socket_path(a))
+            ctl0.acquire(a.profile, a.acquire_timeout, job="xnu-ci discover", repo=a.repo, cache=a.cache)
+            if a.mount:
+                name = os.path.basename(os.path.abspath(a.mount)) or "mount"
+                push_dir(ctl0, a.mount, f"mnt/{name}")
+                a.discover = f'cd {shlex.quote("mnt/" + name)} && {a.discover}'
+        tests = load_tests(a, ctl0)
+    except TooBig as e:
+        print(f"xnu-ci shard: --discover: {e}", file=sys.stderr)
+        return 2
+    finally:
+        if ctl0:
+            with contextlib.suppress(Exception):
+                ctl0.release("ok")
+            ctl0.close()
+    if not tests:
+        print("xnu-ci shard: no tests", file=sys.stderr)
+        return 2
+    shards, est, strategy = plan_shards(tests, a.slots, a.strategy)
+    plan = {"strategy": strategy, "shards": [{"shard": i, "tests": s, "estimated_s": est[i]}
+                                             for i, s in enumerate(shards)]}
+    with open(os.path.join(outdir, "plan.json"), "w") as f:
+        json.dump(plan, f, indent=1)
+    if a.plan_only:
+        json.dump(plan, sys.stdout, indent=1)
+        print()
+        return 0
+    n = len(shards)
+    results = [None] * n
+    t0 = mono()
+    threads = []
+    for k, ids in enumerate(shards):
+        ev = threading.Event()
+        th = threading.Thread(target=run_shard, args=(a, k, ids, n, template, outdir, results, ev), daemon=True)
+        th.start()
+        threads.append(th)
+    for th in threads:
+        th.join()
+    wall = mono() - t0
+    suites, timings = merge_junit(results, n)
+    junit_path = a.junit or os.path.join(outdir, "junit.xml")
+    ET.ElementTree(xml_sanitize(suites)).write(junit_path, encoding="utf-8", xml_declaration=True)
+    failed = [r for r in results if not r or r["status"] != "ok"]
+    ssum = sum((r or {}).get("exec_s") or 0 for r in results)
+    summary = {"strategy": strategy, "shards": results, "tests": len(tests), "shard_count": n,
+               "failed_shards": [r["shard"] for r in failed if r], "wall_s": round(wall, 3),
+               "sum_exec_s": round(ssum, 3), "parallel_speedup": round(ssum / wall, 2) if wall > 0 else None,
+               "junit": junit_path, "timings": timings}
+    spath = a.summary or os.path.join(outdir, "summary.json")
+    with open(spath, "w") as f:
+        json.dump(summary, f, indent=1)
+    for r in results:
+        if r:
+            print(f"shard {r['shard']}: {r['status']:7} rc={r['rc']} slot={r['slot']} tests={len(r['tests'])} "
+                  f"pickup={r['pickup_s']}s exec={r['exec_s']}s{' forensics=' + r['forensics'] if r.get('forensics') else ''}"
+                  f"{' error=' + r['error'] if r.get('error') else ''}")
+    print(f"xnu-ci shard: {len(tests)} tests on {n} shard(s) ({strategy}) in {wall:.2f}s wall, "
+          f"{ssum:.2f}s exec total; {len(failed)} failed; summary {spath}, junit {junit_path}")
+    return 0 if not failed else 1
+
+
+# --------------------------------------------------------------------------- shell, status
+
+def cmd_shell(a):
+    ctl = Ctl(socket_path(a))
+    try:
+        lease = ctl.acquire(a.profile, a.acquire_timeout, job="xnu-ci shell", repo=a.repo, cache=a.cache)
+        print(f"xnu-ci: slot {lease['slot']} ({lease['profile']}, {lease.get('transport')}), lease {lease['lease']}",
+              file=sys.stderr)
+        env = dict(lease.get("env") or {})
+        t = lease.get("transport")
+        if t == "broker":
+            return xe.interactive(lease["broker_sock"], ["/bin/bash", "-l"], dict(xe.guest_env(), **env))
+        if t == "ssh":
+            exports = "".join(f"export {k}={shlex.quote(str(v))}; " for k, v in env.items())
+            argv = list(lease["ssh_argv"]) + [exports + 'mkdir -p "$XNU_CI_WORK"; cd "$XNU_CI_WORK"; exec bash -l']
+            return subprocess.call(argv)
+        if t == "local":   # dry run: the slot's directory on this host
+            return subprocess.call(["bash", "-i"], cwd=lease["root"], env=dict(os.environ, HOME=lease["root"], **env))
+        print(f"xnu-ci: transport {t} has no shell", file=sys.stderr)
+        return 1
+    finally:
+        with contextlib.suppress(Exception):
+            ctl.release("ok")
+        ctl.close()
+
+
+def fmt_lat(d):
+    if not d or not d.get("count"):
+        return "-"
+    return f"n={d['count']} p50={d['p50']:.3f}s p90={d['p90']:.3f}s max={d['max']:.3f}s"
+
+
+def cmd_status(a):
+    ctl = Ctl(socket_path(a))
+    try:
+        st = ctl.call({"op": "status"})["status"]
+    finally:
+        ctl.close()
+    if a.json:
+        json.dump(st, sys.stdout, indent=1)
+        print()
+        return 0
+    cow = st.get("cow") or {}
+    print(f"xnu-runnerd {st['version']} ({st['backend']}{', dry run' if st['dry_run'] else ''}) layout {st['layout']} "
+          f"host CPUs {st['host_cpus']} CoW {cow.get('backend')} warm target {st['target']}")
+    print(f"{'slot':>4} {'state':10} {'profile':9} {'transport':9} {'cpus':8} {'nic':6} {'uses':>4} {'boots':>5} "
+          f"{'boot_s':>7}  lease")
+    for s in st["slots"]:
+        print(f"{s['slot']:>4} {s['state']:10} {s['profile'] or '-':9} {s['transport'] or '-':9} {s['cpus']:8} "
+              f"{s['nic']:6} {s['uses']:>4} {s['boots']:>5} {s['boot_s'] if s['boot_s'] is not None else '-':>7}  "
+              f"{s['lease'] or '-'}")
+    for k, v in st["latency"].items():
+        print(f"{k:9} {fmt_lat(v)}")
+    print(f"counts {json.dumps(st['counts'], sort_keys=True)}; idle {st['idle_s']}s of {st['idle_poweroff_s']}s "
+          f"before poweroff (fired {st['poweroffs']}); allow {','.join(st['allow'])}"
+          f"{' +forks' if st['allow_forks'] else ''}")
+    return 0
+
+
+# --------------------------------------------------------------------------- bench
+
+def pct(v, p):
+    v = sorted(v)
+    return round(v[min(len(v) - 1, int(p * (len(v) - 1) + 0.5))], 4) if v else None
+
+
+def lat(v):
+    return {"n": len(v), "p50": pct(v, 0.5), "p90": pct(v, 0.9), "max": round(max(v), 4) if v else None,
+            "mean": round(sum(v) / len(v), 4) if v else None}
+
+
+def bench_shard_wall(a, slots, tests, secs):
+    """Wall time of `tests` synthetic tests of `secs` each on `slots` slots, through cmd_shard's machinery."""
+    outdir = os.path.join(a.out or "xnu-ci-bench", f"shard-{slots}")
+    ns = argparse.Namespace(**vars(a))
+    ns.tests = [f"t{i:04d}" for i in range(tests)]
+    ns.manifest = ns.discover = ns.timings = None
+    ns.slots = slots
+    ns.strategy = "rr"
+    ns.out = outdir
+    ns.junit = ns.summary = None
+    ns.plan_only = False
+    ns.mount = None
+    ns.env = []
+    ns.artifacts = []
+    ns.workspace = False
+    ns.cache = False
+    ns.command = [f'for t in {{tests}}; do sleep {secs}; done']
+    t0 = mono()
+    rc = cmd_shard_quiet(ns)
+    return mono() - t0, rc
+
+
+def cmd_shard_quiet(ns):
+    saved = sys.stdout
+    sys.stdout = io.StringIO()
+    try:
+        return cmd_shard(ns)
+    finally:
+        sys.stdout = saved
+
+
+def cmd_bench(a):
+    res = {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "socket": socket_path(a)}
+    ctl = Ctl(socket_path(a))
+    try:
+        st = ctl.call({"op": "status"})["status"]
+    finally:
+        ctl.close()
+    res["dry_run"] = st["dry_run"]
+    res["layout"] = st["layout"]
+    res["cow"] = (st.get("cow") or {}).get("backend")
+    profiles = [p for p in a.profiles.split(",") if p]
+    for prof in profiles:
+        if prof not in st["target"] and not a.force:
+            res[prof] = {"skipped": "no warm target for this profile (use --force to wait for a cold boot)"}
+            continue
+        pick, rtt, ex = [], [], []
+        transport = None
+        for i in range(a.iterations):
+            ctl = Ctl(socket_path(a))
+            try:
+                t0 = mono()
+                lease = ctl.acquire(prof, a.acquire_timeout, job=f"bench {prof} {i}")
+                rtt.append(mono() - t0)
+                pick.append(lease["pickup_s"])
+                transport = lease.get("transport")
+                for _ in range(a.execs if i == 0 else 1):
+                    t1 = mono()
+                    rc, _, _ = ctl.capture("true", timeout=30)
+                    ex.append(mono() - t1)
+                ctl.release("ok")
+            finally:
+                ctl.close()
+            # let the pool refill so each pickup measures a warm handout, not a reboot
+            deadline = mono() + a.refill_timeout
+            while mono() < deadline:
+                c = Ctl(socket_path(a))
+                try:
+                    s = c.call({"op": "status"})["status"]
+                finally:
+                    c.close()
+                if sum(1 for x in s["slots"] if x["state"] == "warm" and x["profile"] == prof) >= \
+                        min(s["target"].get(prof, 1), 1):
+                    break
+                time.sleep(0.05)
+        res[prof] = {"transport": transport, "pickup_server_s": lat(pick), "acquire_rtt_s": lat(rtt),
+                     "exec_true_s": lat(ex)}
+    c = Ctl(socket_path(a))
+    try:
+        s = c.call({"op": "status"})["status"]
+    finally:
+        c.close()
+    res["cold_boot_s"] = s["latency"].get("boot_s")
+    res["reset_s"] = s["latency"].get("reset_s")
+    if a.tests > 0:
+        w1, rc1 = bench_shard_wall(a, 1, a.tests, a.test_seconds)
+        wn, rcn = bench_shard_wall(a, a.slots, a.tests, a.test_seconds)
+        res["throughput"] = {"tests": a.tests, "test_seconds": a.test_seconds, "one_slot_wall_s": round(w1, 3),
+                             f"{a.slots}_slot_wall_s": round(wn, 3), "speedup": round(w1 / wn, 2) if wn else None,
+                             "rc": [rc1, rcn]}
+    bp = res["cold_boot_s"] or {}
+    hp = (res.get(profiles[0]) or {}) if profiles else {}
+    if bp.get("p50") is not None and hp.get("acquire_rtt_s", {}).get("p50") is not None:
+        # what a job waits for: a cold boot vs a warm lease as the client sees it (control-socket round trip)
+        res["cold_vs_warm"] = {"cold_start_s": bp["p50"], "warm_pickup_s": hp["acquire_rtt_s"]["p50"],
+                               "measured_as": "client acquire round trip",
+                               "ratio": round(bp["p50"] / max(hp["acquire_rtt_s"]["p50"], 1e-4), 1)}
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump(res, f, indent=1)
+    print(f"xnu-ci bench ({'DRY RUN, mock numbers' if res['dry_run'] else 'live'}; layout {res['layout']}, CoW {res['cow']})")
+    for prof in profiles:
+        d = res.get(prof) or {}
+        if "skipped" in d:
+            print(f"  {prof:9} skipped: {d['skipped']}")
+            continue
+        print(f"  {prof:9} transport={d['transport']} pickup {fmt2(d['pickup_server_s'])} "
+              f"acquire-rtt {fmt2(d['acquire_rtt_s'])} exec(true) {fmt2(d['exec_true_s'])}")
+    print(f"  cold boot {fmt_lat(res['cold_boot_s'])}; reset {fmt_lat(res['reset_s'])}")
+    if "cold_vs_warm" in res:
+        cw = res["cold_vs_warm"]
+        print(f"  cold start p50 {cw['cold_start_s']}s vs warm pickup (acquire round trip) p50 "
+              f"{cw['warm_pickup_s'] * 1000:.1f}ms: {cw['ratio']}x" + (" (dry: the boot is simulated)" if res["dry_run"] else ""))
+    if "throughput" in res:
+        t = res["throughput"]
+        print(f"  {t['tests']} tests x {t['test_seconds']}s: 1 slot {t['one_slot_wall_s']}s, {a.slots} slots "
+              f"{t[f'{a.slots}_slot_wall_s']}s ({t['speedup']}x), rc {t['rc']}")
+    return 0 if all(x == 0 for x in (res.get("throughput") or {}).get("rc", [0])) else 1
+
+
+def fmt2(d):
+    return f"p50={d['p50'] * 1000:.1f}ms p90={d['p90'] * 1000:.1f}ms" if d and d.get("n") else "-"
+
+
+# --------------------------------------------------------------------------- main
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="xnu-ci", description="Commands, test shards and shells on warm macOS slots.",
+                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
+    p.add_argument("--socket", default=None, help=f"xnu-runnerd's control socket ($XNU_CI_SOCKET, {DEFAULT_SOCKET})")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp, cmd=True):
+        sp.add_argument("--profile", default="headless")
+        sp.add_argument("--cache", action="store_true", help="the cache plane's environment")
+        sp.add_argument("--mount", default=None, metavar="DIR", help="copy DIR into the guest and run there")
+        sp.add_argument("--workspace", action="store_true", help="mount the host's NFS workspace first")
+        sp.add_argument("--repo", default=None, help="OWNER/REPO the job is for (checked against the allowlist)")
+        sp.add_argument("--acquire-timeout", type=float, default=300)
+        if cmd:
+            sp.add_argument("--timeout", type=float, default=0, help="seconds, 0 = none (the pool's --job-timeout still applies)")
+            sp.add_argument("-e", "--env", action="append", default=[], metavar="NAME=value")
+            sp.add_argument("--artifacts", action="append", default=[], metavar="GLOB")
+            sp.add_argument("--out", default=None)
+            sp.add_argument("command", nargs=argparse.REMAINDER)
+
+    r = sub.add_parser("run", help="run a command on a warm slot")
+    common(r)
+    r.add_argument("--job", default=None)
+    r.add_argument("--expect", type=int, default=None, metavar="SECONDS",
+                   help="the job's expected run time: it gets a guest with at least that long to live")
+    r.add_argument("-v", "--verbose", action="store_true")
+    s = sub.add_parser("shard", help="split tests over N warm slots")
+    s.add_argument("--slots", type=int, required=True)
+    src = s.add_mutually_exclusive_group(required=True)
+    src.add_argument("--manifest", default=None)
+    src.add_argument("--discover", default=None, metavar="CMD", help="prints the test IDs (in a guest)")
+    src.add_argument("--tests", nargs="+", default=None)
+    s.add_argument("--discover-local", action="store_true", help="run --discover on this host instead")
+    s.add_argument("--timings", default=None, help="JSON {id: seconds} (a previous summary works)")
+    s.add_argument("--strategy", choices=["auto", "lpt", "rr"], default="auto")
+    s.add_argument("--junit", default=None)
+    s.add_argument("--summary", default=None)
+    s.add_argument("--plan-only", action="store_true")
+    common(s)
+    sh = sub.add_parser("shell", help="an interactive shell on a warm slot")
+    common(sh, cmd=False)
+    st = sub.add_parser("status", help="the pool's slots and latencies")
+    st.add_argument("--json", action="store_true")
+    b = sub.add_parser("bench", help="warm pickup, exec latency, cold boot, 1 vs N slot throughput")
+    b.add_argument("--iterations", type=int, default=10)
+    b.add_argument("--execs", type=int, default=20, help="exec(true) round trips on the first lease")
+    b.add_argument("--profiles", default="headless")
+    b.add_argument("--slots", type=int, default=2)
+    b.add_argument("--tests", type=int, default=16)
+    b.add_argument("--test-seconds", type=float, default=0.25)
+    b.add_argument("--acquire-timeout", type=float, default=300)
+    b.add_argument("--refill-timeout", type=float, default=120)
+    b.add_argument("--force", action="store_true")
+    b.add_argument("--json", default=None)
+    b.add_argument("--out", default=None)
+    b.add_argument("--repo", default=None)
+    b.add_argument("--profile", default="headless")
+    b.add_argument("--timeout", type=float, default=0)
+    return p
+
+
+def main(argv=None):
+    a = build_parser().parse_args(argv)
+    if getattr(a, "command", None) and a.command and a.command[0] == "--":
+        a.command = a.command[1:]
+    try:
+        return {"run": cmd_run, "shard": cmd_shard, "shell": cmd_shell, "status": cmd_status,
+                "bench": cmd_bench}[a.cmd](a)
+    except CtlError as e:
+        print(f"xnu-ci: {e}", file=sys.stderr)
+        return 3
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

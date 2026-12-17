@@ -15,9 +15,22 @@
 #include "adt.h"
 #include "world.h"
 #include "../xnu-patches/include/linux64_abi.h"
+#define XPD_COUNTER() fki_counter()
+#include "../xnu-patches/include/xpd.h"
 
 static char *image = "xnu/kernel.macho";
 module_param(image, charp, 0444);
+/*
+ * The guest slot this xnu.ko runs (fki.h, FKI 7): 0, the single guest of FKI 6; another slot is a copy of this module
+ * built under another name (xnu<slot>.ko, scripts/xnulinux-boot.sh --slot), with its CPUs in cpu_list (Linux's numbers,
+ * one for each of cpus). Its log lines start with "g<slot> ".
+ */
+static int xnu_gslot;
+module_param_named(slot, xnu_gslot, int, 0444);
+static int cpu_list[64];
+static int cpu_list_n;
+module_param_array(cpu_list, int, &cpu_list_n, 0444);
+static int slot_attached;
 static int mode = 2;
 module_param(mode, int, 0444);
 static int ram_mb = 256;
@@ -69,7 +82,7 @@ static u64_t a_cpu_entry;			/* XNU's linux64_cpu_entry */
 static int el0_mode;				/* nonzero when host reports FKI_CAP_EL0 */
 struct cpu_slot_hot {
 	volatile int in_xnu_state, in_call;
-	unsigned long upcalls, last_call;
+	unsigned long upcalls, last_call, idles;
 	void *utcb;
 	void *utcb_as;
 	u64_t utcb_thread;
@@ -88,6 +101,89 @@ static inline unsigned this_slot(void)
 	__asm__ volatile("mrs %0, mpidr_el1" : "=r"(m));
 	return LINUX64_CPU_SLOT(m);
 }
+
+_Static_assert(!(LINUX64_XPD_RING_NREC & (LINUX64_XPD_RING_NREC - 1)), "XPD ring capacity is a power of two");
+_Static_assert(!(LINUX64_XPD_RING_BYTES & 63), "XPD ring stride keeps every ring 64-byte aligned");
+_Static_assert(LINUX64_XPD_RING_BYTES == XPD_HDR + LINUX64_XPD_RING_NREC * XPD_REC, "XPD ring stride matches its header and records");
+static char *xpd_log;
+module_param(xpd_log, charp, 0444);
+static unsigned char *xpd_rings;
+static int xpd_cpus;
+static unsigned char xpd_ring_of_slot[LINUX64_CPU_SLOTS];
+
+static inline struct xpd_rec *xpd_host_rec(struct xpd_hdr *h, xpd_u64 i)
+{
+	return (struct xpd_rec *)((char *)h + XPD_HDR + XPD_REC * (i & (LINUX64_XPD_RING_NREC - 1)));
+}
+
+static inline int xpd_host_emit(struct xpd_hdr *h, xpd_u16 kind, xpd_u64 a0, xpd_u64 a1, xpd_u8 flags)
+{
+	xpd_u64 head, tail;
+	xpd_u32 busy, seq;
+	struct xpd_rec *r;
+
+	if (XPD_LOAD_ACQ(&h->magic) != XPD_MAGIC)
+		return 0;
+	busy = READ_ONCE(h->busy);
+	if (busy) {
+		h->nested++;
+		return 0;
+	}
+	WRITE_ONCE(h->busy, 1);
+	XPD_BARRIER();
+	seq = h->seq++;
+	head = READ_ONCE(h->head);
+	tail = READ_ONCE(h->tail);
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	if (head - tail >= LINUX64_XPD_RING_NREC) {
+		h->dropped++;
+		XPD_BARRIER();
+		WRITE_ONCE(h->busy, 0);
+		return 0;
+	}
+	r = xpd_host_rec(h, head);
+	r->tc = XPD_COUNTER();
+	r->seq = seq;
+	r->kind = kind;
+	r->cpu = (xpd_u8)h->cpu;
+	r->flags = flags;
+	r->a0 = a0;
+	r->a1 = a1;
+	XPD_STORE_REL(&h->head, head + 1);
+	XPD_BARRIER();
+	WRITE_ONCE(h->busy, 0);
+	return 1;
+}
+
+static inline xpd_u64 xpd_host_drain(struct xpd_hdr *h, struct xpd_rec *out, xpd_u64 max)
+{
+	xpd_u64 tail = READ_ONCE(h->tail), head = READ_ONCE(h->head), n = 0;
+
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	if (max > LINUX64_XPD_RING_NREC)
+		max = LINUX64_XPD_RING_NREC;
+	while (tail + n < head && n < max) {
+		out[n] = *xpd_host_rec(h, tail + n);
+		n++;
+	}
+	XPD_STORE_REL(&h->tail, tail + n);
+	return n;
+}
+
+static inline void xnu_xpd(xpd_u16 kind, xpd_u64 a0, xpd_u64 a1)
+{
+	unsigned char *rings = READ_ONCE(xpd_rings);
+	if (!rings)
+		return;
+	unsigned s = this_slot();
+	if (s >= LINUX64_CPU_SLOTS)
+		return;
+	unsigned r = READ_ONCE(xpd_ring_of_slot[s]);
+	if (!r || r > LINUX64_XPD_RINGS)
+		return;
+	xpd_host_emit((struct xpd_hdr *)(rings + (u64_t)(r - 1) * LINUX64_XPD_RING_BYTES), kind, a0, a1, 0);
+}
+
 /* Writing 1 ends the run at XNU's next call into the host; insmod returns and the module can be removed */
 static int stop_run;
 module_param(stop_run, int, 0644);
@@ -121,11 +217,34 @@ void xnu_world_pac_abort_el0(int err)
 static struct xnu_image img;
 static struct fki_pac_keys xnu_user_keys;	/* separate PAC key domain for EL0 user contexts */
 static struct fki_region l2page;
+static struct fki_region empty_ttbr0;	/* 16 KB granule: XNU's first TTBR0, an empty L1 table (Linux's is a 2-entry L0) */
 static unsigned long long *window_slot, *window_l1;
-static unsigned char window_owned[512];
+static unsigned char window_owned[2048];
 static u64_t diag_va[6];
-#define XNU_L1_FIRST 384	/* VM_MIN_KERNEL_ADDRESS 0xffffffe000000000 */
-#define XNU_L1_LAST 495	/* VM_MAX_KERNEL_ADDRESS 0xfffffffbffffffff */
+/*
+ * The host's translation geometry (fki_page_shift): 4 KB granule s = 12, 16 KB s = 14. A table has g_n = 1 << (s - 3)
+ * entries; an L2 entry maps g_block = 1 << g_l2s bytes (2 MiB, 32 MiB), an L1 entry 1 << g_l1s (1 GiB, 64 GiB).
+ */
+static unsigned g_s, g_n, g_l2s, g_l1s;
+static u64_t g_page, g_block;
+/* XNU's kernel VA range in L1 entries: VM_MIN_KERNEL_ADDRESS 0xffffffe000000000 .. VM_MAX_KERNEL_ADDRESS 0xfffffffbffffffff
+ * (4 KB: 384..495; 16 KB: 2046..2047) */
+static unsigned xnu_l1_first, xnu_l1_last;
+static u64_t window_base;	/* the bootstrap window: L2-block aligned, at or below the image's vmlow */
+/*
+ * With a 16 KB granule one L1 entry spans 64 GiB, and the one XNU's image is linked in (0xfffffff000000000) also holds
+ * Linux's PCI I/O and fixmap: that "shared" entry is never XNU's to install or clear. Its bootstrap mapping is 32 MiB
+ * blocks in Linux's own L2 table (fki_window_l2_set); at LINUX64_CALL_KERNEL_TABLES the entry is handed to XNU's L2 table
+ * with Linux's entries copied into it (fki_window_l2_adopt), and back to Linux's when the run is over
+ * (fki_window_l2_restore).
+ */
+enum { SHARED_NONE, SHARED_BOOT, SHARED_ADOPTED };
+static int shared_state;
+static unsigned shared_idx, shared_hi;	/* the L1 index; XNU's L2 entries are [0, shared_hi) */
+static u64_t shared_va;			/* the shared entry's first address */
+static unsigned boot_count;		/* bootstrap blocks installed in Linux's L2 table, from window_base */
+static fki_u64 saved_l1_desc;		/* Linux's descriptor for the shared entry while XNU's L2 table has it */
+static unsigned long long *adopted_l2_va;
 static void *blob;
 /* A root RAM disk (firmware blob): placed in XNU's DRAM after the ADT, /chosen/memory-map RAMDisk, boot-arg rd=md0. */
 static char *ramdisk;
@@ -170,7 +289,7 @@ static void *hd_file; static fki_u64 hd_size;
 static int console_open;
 static volatile unsigned int xnu_chans;
 /*
- * The host's events for XNU (fki_events()): at the return of every call on XNU's CPU 0, the events of XNU's channels
+ * The host's events for XNU (fki_events_s(xnu_gslot)): at the return of every call on XNU's CPU 0, the events of XNU's channels
  * go into its linux64_host_events and that CPU's linux64_ipi_pending word is set (linux64_abi.h).
  */
 static volatile unsigned int *xnu_host_events, *xnu_ipi_pending;
@@ -185,10 +304,49 @@ module_param(input_in, charp, 0444);
 static char *keystore;		/* the hosted keystore's file (XnuEAN's EAN blobs): read and written through LINUX64_CALL_KEYSTORE_RW */
 module_param(keystore, charp, 0444);
 static void *ks_file;
-/* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write (LINUX64_CALL_DISK_SIZE, _RW, _SYNC) */
+/* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write
+ * (LINUX64_CALL_DISK_SIZE, _RW, _SYNC, _SYNC_START, _SYNC_POLL) */
 static char *disk;
 module_param(disk, charp, 0444);
 static void *dk_file; static fki_u64 dk_size;
+/*
+ * Flushes XNU asked for by LINUX64_CALL_DISK_SYNC_START. Tickets are dk_sync_asked's count. The thread's fsync answers
+ * every ticket taken before it begins: it reads dk_sync_asked after clearing dk_sync_wanted, both sequentially
+ * consistent, so a START it missed sets the flag again and it goes round once more. It then records the newest ticket
+ * it answered (dk_sync_done) and, when it failed, its errno and the newest ticket given out when it returned
+ * (dk_sync_err, dk_sync_err_at).
+ */
+static int sync_delay_ms;	/* debugging: the flush's thread sleeps this long before each fsync (a slow host disk on demand) */
+module_param(sync_delay_ms, int, 0644);
+static void *dk_sync_thread;
+static unsigned long dk_sync_wanted, dk_sync_asked, dk_sync_done, dk_sync_err_at;
+static long dk_sync_err;
+static int dk_sync_fn(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		fki_thread_wait(&dk_sync_wanted);
+		if (!__atomic_exchange_n(&dk_sync_wanted, 0, __ATOMIC_SEQ_CST))
+			return 0;	/* told to stop, nothing asked */
+		unsigned long t = __atomic_load_n(&dk_sync_asked, __ATOMIC_SEQ_CST);	/* every ticket this fsync answers */
+		int ms = READ_ONCE(sync_delay_ms);
+		if (ms > 60000) ms = 60000;
+		while (ms > 0 && !fki_thread_should_stop()) {
+			unsigned step = ms > 100 ? 100 : (unsigned)ms;
+
+			fki_msleep(step);
+			ms -= (int)step;
+		}
+		long r = fki_file_sync_task(dk_file);
+		if (r < 0) {
+			unsigned long at = __atomic_load_n(&dk_sync_asked, __ATOMIC_SEQ_CST);
+
+			__atomic_store_n(&dk_sync_err, r, __ATOMIC_RELAXED);
+			__atomic_store_n(&dk_sync_err_at, at, __ATOMIC_RELEASE);
+		}
+		__atomic_store_n(&dk_sync_done, t, __ATOMIC_RELEASE);
+	}
+}
 /*
  * What iBoot tells an APFS boot in /chosen: the system volume's UUID (boot-uuid; boot-arg rd=uuid finds the root by it) and
  * the volume group's folder in Preboot (apfs-preboot-uuid: kern.apfsprebootuuid, from which dyld's libignition grafts the
@@ -221,8 +379,31 @@ static int uuid_ok(const char *s)
 static void *in_file; static fki_u64 in_off;
 struct xnu_world xnu_W;
 
-static void logs(const char *s) { fki_log(s, x_strlen(s)); }
-static void logs_alert(const char *s) { fki_log_alert(s, x_strlen(s)); }
+static void xlog(const char *s, unsigned long n, int alert)
+{
+	static char m[1040];	/* (a console line is up to 1 KB: not on the stack) */
+	static int m_lock;
+	unsigned long j = 0;
+
+	if (!xnu_gslot) {
+		if (alert) fki_log_alert(s, n);
+		else fki_log(s, n);
+		return;
+	}
+	/* "g<slot> " first: the guests' lines are told apart in the one kernel log */
+	for (int z = 0; !__atomic_compare_exchange_n(&m_lock, &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); z = 0)
+		__asm__ volatile("yield" ::: "memory");
+	m[j++] = 'g';
+	if (xnu_gslot >= 10) m[j++] = '0' + xnu_gslot / 10;
+	m[j++] = '0' + xnu_gslot % 10;
+	m[j++] = ' ';
+	for (unsigned long i = 0; i < n && j < sizeof(m); i++) m[j++] = s[i];
+	if (alert) fki_log_alert(m, j);
+	else fki_log(m, j);
+	__atomic_store_n(&m_lock, 0, __ATOMIC_RELEASE);
+}
+static void logs(const char *s) { xlog(s, x_strlen(s), 0); }
+static void logs_alert(const char *s) { xlog(s, x_strlen(s), 1); }
 static void logkv(const char *k, u64_t v)
 {
 	char buf[128]; char *p = buf;
@@ -252,7 +433,7 @@ static int run_m1(void)
 	unsigned int crc = ((crc32_fn)cr)(0, (const void *)v, len);
 	fki_leave(c, &saved);
 	logs("xnu: XNU code ran inside Linux; XNU's version string:");
-	fki_log((const char *)v, len);
+	xlog((const char *)v, len, 0);
 	logkv("xnu: strlen(version) computed by XNU", len);
 	logkv("xnu: crc32(version) computed by XNU", crc);
 	return 0;
@@ -315,26 +496,28 @@ module_param(vm16k, int, 0444);
 /* Walk XNU's kernel tables (inside its contiguous DRAM) for va and log the descriptors. */
 static unsigned long long *tbl_va(u64_t desc)
 {
-	u64_t pa = desc & 0x0000fffffffff000ULL;
+	u64_t pa = desc & 0x0000ffffffffffffULL & ~(g_page - 1);
 	if (pa < img.region.pa || pa >= img.region.pa + img.region.size) return 0;
 	return (unsigned long long *)((char *)img.region.va + (pa - img.region.pa));
 }
 
 static void walk_log(const char *what, u64_t va, const unsigned long long *l1)
 {
-	u64_t d1 = l1[(va >> 30) & 511], d2 = 0, d3 = 0;
+	unsigned i1 = (va >> g_l1s) & (g_n - 1), i2 = (va >> g_l2s) & (g_n - 1), i3 = (va >> g_s) & (g_n - 1);
+	u64_t d1 = l1[i1], d2 = 0, d3 = 0;
 	logs(what);
 	logkv("xnu:   va", va);
+	logkv("xnu:   L1 index", i1);
 	logkv("xnu:   L1", d1);
 	if ((d1 & 3) == 3) {
 		unsigned long long *t2 = tbl_va(d1);
 		if (!t2) { logs("xnu:   L2 table outside XNU DRAM"); return; }
-		d2 = t2[(va >> 21) & 511];
+		d2 = t2[i2];
 		logkv("xnu:   L2", d2);
 		if ((d2 & 3) == 3) {
 			unsigned long long *t3 = tbl_va(d2);
 			if (!t3) { logs("xnu:   L3 table outside XNU DRAM"); return; }
-			d3 = t3[(va >> 12) & 511];
+			d3 = t3[i3];
 			logkv("xnu:   L3", d3);
 		}
 	}
@@ -597,7 +780,7 @@ static void kick_other_cpus(int me)
 {
 	for (int c = 0; c < cpus; c++)
 		if (c != me && (c == 0 || cpu_running[c]))
-			fki_kick_cpu(c);
+			fki_kick_cpu_s(xnu_gslot, c);
 }
 static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 {
@@ -639,7 +822,7 @@ static void host_events_post(unsigned slot)
 
 	if (linux_cpu_of_slot[slot] != 0)
 		return;
-	ev = fki_events() & xnu_chans;	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
+	ev = fki_events_s(xnu_gslot) & xnu_chans;	/* taken whatever they are: fki_idle_until_s does not sleep on one that is pending */
 	if (!ev || !xnu_host_events)
 		return;
 	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
@@ -656,10 +839,10 @@ static void host_events_post(unsigned slot)
 static long console_input(void *buf, unsigned long len)
 {
 	unsigned long in, out;
-	long n = fki_chan_read(CONSOLE_CHAN, buf, len);
+	long n = fki_chan_read_s(xnu_gslot, CONSOLE_CHAN, buf, len);
 
-	if (n == 0 && (fki_chan_state(CONSOLE_CHAN, &in, &out) & FKI_CHAN_HUP) && !in)
-		fki_chan_reopen(CONSOLE_CHAN);
+	if (n == 0 && (fki_chan_state_s(xnu_gslot, CONSOLE_CHAN, &in, &out) & FKI_CHAN_HUP) && !in)
+		fki_chan_reopen_s(xnu_gslot, CONSOLE_CHAN);
 	return n;
 }
 
@@ -677,7 +860,7 @@ static long xnu_chan(struct linux64_chan_req *q)
 		if (xnu_chans & bit)
 			return -16;
 		xnu_chans |= bit;	/* before the end is open: an event of its first moments is XNU's already */
-		r = fki_chan_open(n);
+		r = fki_chan_open_s(xnu_gslot, n);
 		if (r)
 			xnu_chans &= ~bit;
 		return r;
@@ -686,15 +869,15 @@ static long xnu_chan(struct linux64_chan_req *q)
 		return -9;
 	switch (q->op) {
 	case LINUX64_CHAN_OP_CLOSE:
-		fki_chan_close(n);
+		fki_chan_close_s(xnu_gslot, n);
 		xnu_chans &= ~bit;
 		return 0;
 	case LINUX64_CHAN_OP_READ:
-		return fki_chan_read(n, q->buf, (unsigned long)q->len);
+		return fki_chan_read_s(xnu_gslot, n, q->buf, (unsigned long)q->len);
 	case LINUX64_CHAN_OP_WRITE:
-		return fki_chan_write(n, q->buf, (unsigned long)q->len);
+		return fki_chan_write_s(xnu_gslot, n, q->buf, (unsigned long)q->len);
 	case LINUX64_CHAN_OP_STATE:
-		r = fki_chan_state(n, &in, &out);
+		r = fki_chan_state_s(xnu_gslot, n, &in, &out);
 		q->in = in;
 		q->out = out;
 		return r;
@@ -707,11 +890,43 @@ static void xnu_chans_close(void)
 {
 	for (unsigned int n = 0; n < FKI_CHANNELS; n++)
 		if (xnu_chans & (1U << n)) {
-			fki_chan_close(n);
+			fki_chan_close_s(xnu_gslot, n);
 			xnu_chans &= ~(1U << n);
 		}
 }
 
+/*
+ * LINUX64_CALL_DISK_RW_PHYS: len bytes of the disk at off, read into or written from XNU's DRAM at physical address pa,
+ * through Linux's own mapping of that DRAM (fki_file_rw_direct: no bounce buffer, interrupts on). Only where XNU's
+ * physical addresses are the region's real ones (mode 3 on an EL1 host); -ENXIO otherwise (XnuDisk stops asking and
+ * uses its bounce buffer from then on), -EINVAL for an address outside the region (XnuDisk moves that piece through
+ * its bounce buffer).
+ */
+static long disk_rw_phys(int write, u64_t pa, u64_t len, u64_t off)
+{
+	if (!dk_file || mode != 3 || el0_mode || !img.region.va)
+		return -6;
+	if (!len || pa < img.region.pa || len > img.region.size || pa - img.region.pa > img.region.size - len)
+		return -22;
+	return fki_file_rw_direct(dk_file, write, (char *)img.region.va + (pa - img.region.pa), (unsigned long)len, off);
+}
+
+/*
+ * The host calls that never block and come in storms (NET_RECV some 350 000 a second on one CPU), IPI, CONSOLE_READ and
+ * DISK_SYNC_POLL: at most one HCALL_IN/HCALL_OUT pair per XPD_FAST_US on a CPU slot, so they cannot fill its ring
+ * between two drain passes; the next one recorded carries in its HCALL_IN's a1 how many were not. Every other call is
+ * recorded every time. A slot's state is only touched by the one thread bound to that slot, as its ring's own: no atomics.
+ */
+#define XPD_FAST_US 500
+static struct xpd_fast {
+	u64_t next;		/* fki_counter() from which the next one is recorded */
+	unsigned long quiet;	/* not recorded since the last one that was */
+} __attribute__((aligned(64))) xpd_fast[LINUX64_CPU_SLOTS];
+static inline int xpd_fast_call(unsigned long call)
+{
+	return call == LINUX64_CALL_NET_RECV || call == LINUX64_CALL_IPI || call == LINUX64_CALL_CONSOLE_READ ||
+	    call == LINUX64_CALL_DISK_SYNC_POLL;
+}
 /* XNU calls into the host: enum linux64_call (linux64_abi.h); a non-zero return ends the run */
 static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2);
 long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
@@ -739,9 +954,28 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		}
 		t0 = fki_counter();
 	}
+	int xpd_hcall = call != LINUX64_CALL_IDLE && call != LINUX64_CALL_PREEMPTED &&
+	    call != LINUX64_CALL_UTCB_RESUME && call != LINUX64_CALL_UTCB_RUN;
+	unsigned long xpd_quiet = 0;
+	if (xpd_hcall && READ_ONCE(xpd_rings) && xpd_fast_call(call)) {
+		struct xpd_fast *f = &xpd_fast[in_s];
+		u64_t now = fki_counter();
+		if (now < f->next) {
+			f->quiet++;
+			xpd_hcall = 0;	/* and no HCALL_OUT for it either */
+		} else {
+			f->next = now + fki_counter_frequency() / (1000000 / XPD_FAST_US);
+			xpd_quiet = f->quiet;
+			f->quiet = 0;
+		}
+	}
+	if (xpd_hcall)
+		xnu_xpd(XPD_K_HCALL_IN, call, xpd_quiet);
 	hot->in_call = 1;
 	long r = xnu_hook_body(call, a1, a2);
 	hot->in_call = 0;
+	if (xpd_hcall)
+		xnu_xpd(XPD_K_HCALL_OUT, call, 0);
 	if (do_perf)
 		acct_add(call, fki_counter() - t0);
 	if (r) {
@@ -808,6 +1042,46 @@ static __always_inline u64_t xnu_user_pac_exec(u64_t val, u64_t disc,
 
 static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2)
 {
+	/*
+	 * The calls a running system makes most (thousands a second on every CPU), before the chain of tests below: idle,
+	 * IPIs, a host interrupt. Below, IDLE came after some thirty others.
+	 */
+	switch (call) {
+	case LINUX64_CALL_IDLE: {		/* XNU idle: let Linux run until XNU's next timer deadline */
+		/* each CPU's own count (one shared counter was a cache line every CPU wrote on every idle call) */
+		unsigned long idles = ++cpu_hot[this_slot()].idles;
+		if ((idles & (idles - 1)) == 0 && idles >= 1024) logkv("xnu: XNU idle on this CPU, count", idles);
+		if (!a1) {		/* a timer is due: only let Linux take its interrupts */
+			xnu_xpd(XPD_K_OUT, 0, LINUX64_CALL_IDLE);
+			fki_yield();
+			xnu_xpd(XPD_K_IN, 0, LINUX64_CALL_IDLE);
+		} else {			/* sleep until XNU's next timer, at most 20 ms (XNU's devices are polled from its timers) */
+			u64_t ns = a1 < 20000000ULL ? a1 : 20000000ULL;
+			xnu_xpd(XPD_K_OUT, 0, LINUX64_CALL_IDLE);
+			fki_idle_until_s(xnu_gslot, fki_counter() + ns * fki_counter_frequency() / 1000000000ULL, ns,
+			    (const volatile unsigned int *)a2);
+			xnu_xpd(XPD_K_IN, 0, LINUX64_CALL_IDLE);
+		}
+		if (unlikely(idle_max)) {	/* (debugging) all CPUs' idle calls together */
+			static unsigned long all;
+			return __atomic_add_fetch(&all, 1, __ATOMIC_RELAXED) >= (unsigned long)idle_max;
+		}
+		return 0;
+	}
+	case LINUX64_CALL_IPI: {		/* XNU's CPU of MPIDR a1 has an IPI pending: make it look */
+		int c = linux_cpu_of_slot[LINUX64_CPU_SLOT(a1)];
+		if (c >= 0)
+			fki_kick_cpu_s(xnu_gslot, c);
+		return 0;
+	}
+	case LINUX64_CALL_PREEMPTED:		/* XNU busy: a host IRQ preempted its user code; let Linux handle it */
+		xnu_xpd(XPD_K_OUT, 0, LINUX64_CALL_PREEMPTED);
+		fki_yield();
+		xnu_xpd(XPD_K_IN, 0, LINUX64_CALL_PREEMPTED);
+		return 0;
+	default:
+		break;
+	}
 	if (call == LINUX64_CALL_USER_PAC_OP) {
 		struct linux64_user_pac_req *q = (struct linux64_user_pac_req *)a1;
 		if (!q)
@@ -1019,7 +1293,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_RECV) {	/* XNU's Ethernet link: one frame each way */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
-		q->result = call == LINUX64_CALL_NET_SEND ? fki_net_send(q->buf, (unsigned long)q->len) : fki_net_recv(q->buf, (unsigned long)q->len);
+		q->result = call == LINUX64_CALL_NET_SEND ? fki_net_send_s(xnu_gslot, q->buf, (unsigned long)q->len) : fki_net_recv_s(xnu_gslot, q->buf, (unsigned long)q->len);
 		return 0;
 	}
 	if (call == LINUX64_CALL_WALLCLOCK) {		/* the host's wall clock for XNU's calendar: a1 -> u64[2] {seconds, nanoseconds} UTC */
@@ -1045,8 +1319,35 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		if (q && q->result > 0) acct_disk_slot[this_slot()] += (unsigned long)q->result;
 		return 0;
 	}
+	if (call == LINUX64_CALL_DISK_RW_PHYS) {	/* block disk I/O straight into XNU's DRAM: q->buf is a physical address */
+		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
+		if (!q) return 0;
+		q->result = disk_rw_phys((int)q->write, (u64_t)(uintptr_t)q->buf, q->len, q->off);
+		if (q->result > 0) acct_disk_slot[this_slot()] += (unsigned long)q->result;
+		return 0;
+	}
 	if (call == LINUX64_CALL_DISK_SYNC) {		/* the block disk's file to stable storage: *a1 = 0 or -errno */
 		if (a1) *(long long *)a1 = dk_file ? fki_file_sync(dk_file) : -6;
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_SYNC_START) {	/* a flush on the flush's thread: a ticket into *a1 at once, 0 when there is no disk */
+		if (!a1) return 0;
+		if (!dk_file) { *(u64_t *)a1 = 0; return 0; }
+		*(u64_t *)a1 = __atomic_add_fetch(&dk_sync_asked, 1, __ATOMIC_SEQ_CST);
+		/* only the START that sets the flag wakes the thread: a START that finds it set comes after the one that set it
+		 * in the flag's order, so its ticket is in the snapshot the thread takes after clearing the flag, and that one's
+		 * wake (or the flag seen before the thread sleeps) gets the thread there */
+		if (!__atomic_exchange_n(&dk_sync_wanted, 1, __ATOMIC_SEQ_CST))
+			fki_thread_wake(dk_sync_thread);
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_SYNC_POLL) {	/* ticket a1: 1 while its fsync runs, then 0 or -errno into *a2 */
+		long long *r = (long long *)a2;
+		if (!r) return 0;
+		if (!dk_file) *r = -6;
+		else if (!a1 || a1 > __atomic_load_n(&dk_sync_asked, __ATOMIC_SEQ_CST)) *r = -22;
+		else if (__atomic_load_n(&dk_sync_done, __ATOMIC_ACQUIRE) < a1) *r = 1;
+		else *r = __atomic_load_n(&dk_sync_err_at, __ATOMIC_ACQUIRE) >= a1 ? __atomic_load_n(&dk_sync_err, __ATOMIC_RELAXED) : 0;
 		return 0;
 	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */
@@ -1068,13 +1369,20 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		return 0;
 	}
 	if (call == LINUX64_CALL_CONSOLE_WRITE) {		/* XNU console bytes (/dev/console): line-buffered into the host log */
+		/*
+		 * One CPU at a time: the line and its length are shared, and two CPUs writing at once took n past the end of
+		 * line (n == sizeof(line) - 1 was never seen) and wrote over what follows it
+		 */
+		static int con_lock;
 		static char line[1000]; static unsigned n;
 		const char *b = (const char *)a1; unsigned long i;
+		for (int z = 0; !__atomic_compare_exchange_n(&con_lock, &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); z = 0)
+			__asm__ volatile("yield" ::: "memory");
 		for (i = 0; b && i < a2; i++) {
 			char c = b[i];
 			if (c == '\r') continue;
-			if (c != '\n') line[n++] = c;
-			if (c == '\n' || n == sizeof(line) - 1) {
+			if (c != '\n' && n < sizeof(line) - 1) line[n++] = c;
+			if (c == '\n' || n >= sizeof(line) - 1) {
 				static char m[1024]; unsigned j = 0, k;
 				const char *p = "darwin console: ";
 				while (*p) m[j++] = *p++;
@@ -1095,6 +1403,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			m[j] = 0; n = 0;
 			logs(m);
 		}
+		__atomic_store_n(&con_lock, 0, __ATOMIC_RELEASE);
 		return 0;
 	}
 	if (call == LINUX64_CALL_KPRINTF) {		/* XNU kprintf */
@@ -1115,19 +1424,36 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		 * the table is read from a copy taken first, never through the slot being replaced (it faulted in Linux's
 		 * context, an oops, whenever the TLB no longer held the bootstrap entry).
 		 */
-		static unsigned long long tte[512];
-		x_memcpy(tte, (const void *)a1, sizeof(tte));
+		static unsigned long long tte[2048];
+		x_memcpy(tte, (const void *)a1, g_n * sizeof(tte[0]));
 		walk_log("xnu: XNU table walk for arm_init (text)", diag_va[0], tte);
 		walk_log("xnu: XNU table walk for the Mach-O header", diag_va[1], tte);
 		walk_log("xnu: XNU table walk for boot args", diag_va[2], tte);
 		walk_log("xnu: XNU table walk for the cpu_tte page", a1, tte);
 		int n = 0, last = -1;
-		for (int i = XNU_L1_FIRST; i <= XNU_L1_LAST; i++) {
+		for (int i = (int)xnu_l1_first; i <= (int)xnu_l1_last; i++) {
 			if (!(tte[i] & 1)) continue;
-			if (window_l1[i] && &window_l1[i] != window_slot) { logkv("xnu: L1 slot in use by Linux, refusing:", i); return 1; }
+			if (shared_state != SHARED_NONE && (unsigned)i == shared_idx) continue;	/* Linux's entry: adopted below */
+			if (window_l1[i] && !window_owned[i]) { logkv("xnu: L1 slot in use by Linux, refusing:", i); return 1; }
 			window_l1[i] = tte[i]; window_owned[i] = 1; n++; last = i;
 		}
 		if (last >= 0) fki_window_set(&window_l1[last], tte[last]);	/* barrier + TLB flush */
+		if (shared_state == SHARED_BOOT) {
+			u64_t d = tte[shared_idx], l2pa = d & 0x0000ffffffffffffULL & ~(g_page - 1);
+			if ((d & 3) != 3 || l2pa < img.region.pa || l2pa + g_page > img.region.pa + img.region.size) {
+				logkv("xnu: XNU has no L2 table in its DRAM for the shared L1 slot, refusing:", d);
+				return 1;
+			}
+			unsigned long long *nl2 = (unsigned long long *)((char *)img.region.va + (l2pa - img.region.pa));
+			int e = fki_window_l2_adopt_s(xnu_gslot, shared_va, nl2, d, 0, shared_hi, &saved_l1_desc);
+			if (e) { logkv("xnu: the shared L1 slot could not be handed to XNU's L2 table, err", (u64_t)(long)e); return 1; }
+			shared_state = SHARED_ADOPTED;
+			adopted_l2_va = nl2;
+			boot_count = 0;		/* fki cleared the bootstrap blocks from Linux's table */
+			logkv("xnu: shared L1 slot adopted: XNU's L2 table at phys", l2pa);
+			logkv("xnu:   Linux's L1 descriptor saved", saved_l1_desc);
+			n++;
+		}
 		logkv("xnu: XNU L1 entries installed", n);
 		/* Touch XNU memory through XNU's own tables now (Linux context: a fault here is a readable oops). */
 		logkv("xnu: probe text word", *(volatile unsigned int *)diag_va[0]);
@@ -1137,23 +1463,6 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		if (diag_va[4]) { volatile u64_t *pc = (void *)diag_va[4]; u64_t v = *pc; *pc = v; logkv("xnu: probe port_crumb (rw)", v); }
 		if (diag_va[5]) { unsigned long l = ((unsigned long (*)(const char *))diag_va[5])("xnulinux"); logkv("xnu: probe exec strlen through XNU tables", l); }
 		logs("xnu: probes done");
-	}
-	if (call == LINUX64_CALL_PREEMPTED) {		/* XNU busy: a host IRQ preempted its user code; let Linux handle it */
-		fki_yield();
-		return 0;
-	}
-	if (call == LINUX64_CALL_IDLE) {		/* XNU idle: let Linux run until XNU's next timer deadline */
-		static unsigned long idles;
-		idles++;
-		if ((idles & (idles - 1)) == 0) logkv("xnu: XNU idle, count", idles);
-		if (!a1)		/* a timer is due: only let Linux take its interrupts */
-			fki_yield();
-		else {			/* sleep until XNU's next timer, at most 20 ms (XNU's devices are polled from its timers) */
-			u64_t ns = a1 < 20000000ULL ? a1 : 20000000ULL;
-			fki_idle_until(fki_counter() + ns * fki_counter_frequency() / 1000000000ULL, ns,
-			    (const volatile unsigned int *)a2);
-		}
-		return idle_max && idles >= (unsigned long)idle_max;
 	}
 	if (call == LINUX64_CALL_ASSERT) {		/* XNU assert() failed */
 		const struct linux64_assert_info *a = (const void *)a1;
@@ -1225,12 +1534,6 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		cpu_running[c] = 1;
 		WRITE_ONCE(cpu_start_arg[c], a2);
 		fki_thread_wake(cpu_thread[c]);
-		return 0;
-	}
-	if (call == LINUX64_CALL_IPI) {		/* XNU's CPU of MPIDR a1 has an IPI pending: make it look */
-		int c = linux_cpu_of_slot[LINUX64_CPU_SLOT(a1)];
-		if (c >= 0)
-			fki_kick_cpu(c);
 		return 0;
 	}
 	if (call == LINUX64_CALL_KERNEL_TABLES)
@@ -1319,18 +1622,18 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	 * XNU identifies its CPUs by MPIDR: its CPU 0 runs here, bound to Linux CPU 0; CPUs 1 .. cpus-1 are Linux's of the
 	 * same numbers, started when XNU asks (LINUX64_CALL_CPU_START). Their slots in the per-CPU arrays must differ.
 	 */
-	int berr = fki_bind_cpu(0);
+	int berr = fki_bind_cpu_s(xnu_gslot, 0);
 	if (berr) { logkv("xnu: cannot bind to cpu0, err", (u64_t)berr); return 0; }
 	if (cpus < 1) cpus = 1;
 	if (cpus > XNU_MAX_CPUS) {
 		logkv("xnu: more CPUs asked for than XNU is built for, using", (u64_t)XNU_MAX_CPUS);
 		cpus = XNU_MAX_CPUS;
 	}
-	if (cpus > fki_num_cpus()) cpus = fki_num_cpus();
+	if (cpus > fki_num_cpus_s(xnu_gslot)) cpus = fki_num_cpus_s(xnu_gslot);
 	for (int i = 0; i < LINUX64_CPU_SLOTS; i++) linux_cpu_of_slot[i] = -1;
 	for (int c = 0; c < cpus; c++) {
 		fki_u64 m = 0;
-		if (fki_cpu_mpidr(c, &m) || linux_cpu_of_slot[LINUX64_CPU_SLOT(m)] >= 0) {
+		if (fki_cpu_mpidr_s(xnu_gslot, c, &m) || linux_cpu_of_slot[LINUX64_CPU_SLOT(m)] >= 0) {
 			logkv("xnu: no distinct MPIDR slot for Linux CPU, using CPUs below it:", (u64_t)c);
 			cpus = c;
 			break;
@@ -1525,7 +1828,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	ba->deviceTreeLength = (unsigned)dt_len;
 	x_memcpy(ba->CommandLine, cmdline, x_strlen(cmdline) + 1);
 	{
-		const char *pg = vm16k ? cmdline_16k : cmdline_4k;
+		const char *pg = (vm16k || g_s == 14) ? cmdline_16k : cmdline_4k;	/* a 16 KB host: 16 KB pages, always */
 		x_memcpy(ba->CommandLine + x_strlen(ba->CommandLine), pg, x_strlen(pg) + 1);
 	}
 	if (rd_size || hd_file) {
@@ -1630,6 +1933,266 @@ static void acct_report(void)
 	logs(buf);
 }
 
+#define XPDL_MAGIC 0x4c445058u
+#define XPDB_MAGIC 0x42445058u
+#define XPDL_HDR 64
+#define XPDL_BLK 64
+#define XPDL_F_FINAL 1u
+#define XPDL_F_RING_ON 1u
+enum { XPDL_ST_RUNNING = 0, XPDL_ST_CLOSED = 1, XPDL_ST_FULL = 2, XPDL_ST_IO_ERROR = 3 };
+
+struct xpdl_hdr {
+	xpd_u32 magic;
+	xpd_u16 version, hdr_size, blk_size, rec_size;
+	xpd_u16 ncpu, undeclared;
+	xpd_u64 ring_bytes, hz, start_tc, end_tc;
+	xpd_u32 status, nblocks;
+	xpd_u64 lost;
+};
+struct xpdl_cpu {
+	xpd_u64 mpidr;
+	xpd_u16 slot, lcpu, ring_cpu, flags;
+};
+struct xpdl_blk {
+	xpd_u32 magic, index;
+	xpd_u16 cpu, flags;
+	xpd_u32 n;
+	xpd_u64 head, dropped, nested;
+	xpd_u32 seq, rsvd0;
+	xpd_u64 tc;
+	xpd_u32 crc, rsvd1;
+};
+_Static_assert(sizeof(struct xpdl_hdr) == XPDL_HDR, "XPDL log header is 64 bytes");
+_Static_assert(sizeof(struct xpdl_cpu) == 16, "XPDL CPU table entry is 16 bytes");
+_Static_assert(sizeof(struct xpdl_blk) == XPDL_BLK, "XPDL block header is 64 bytes");
+
+struct xpd_logw {
+	void *file;
+	xpd_u64 size, off, lost;
+	xpd_u32 status, nblocks;
+};
+static struct xpd_rec xpd_stage[LINUX64_XPD_RING_NREC];	/* one whole ring: 64 KiB at ABI 13's 2048 records */
+static void *xpd_thread;
+
+/* zlib's CRC-32 (reflected polynomial 0xedb88320, input and output inverted), as one constant table. */
+static const xpd_u32 xpd_crc32_table[256] = {
+	0x00000000u, 0x77073096u, 0xee0e612cu, 0x990951bau, 0x076dc419u, 0x706af48fu, 0xe963a535u, 0x9e6495a3u,
+	0x0edb8832u, 0x79dcb8a4u, 0xe0d5e91eu, 0x97d2d988u, 0x09b64c2bu, 0x7eb17cbdu, 0xe7b82d07u, 0x90bf1d91u,
+	0x1db71064u, 0x6ab020f2u, 0xf3b97148u, 0x84be41deu, 0x1adad47du, 0x6ddde4ebu, 0xf4d4b551u, 0x83d385c7u,
+	0x136c9856u, 0x646ba8c0u, 0xfd62f97au, 0x8a65c9ecu, 0x14015c4fu, 0x63066cd9u, 0xfa0f3d63u, 0x8d080df5u,
+	0x3b6e20c8u, 0x4c69105eu, 0xd56041e4u, 0xa2677172u, 0x3c03e4d1u, 0x4b04d447u, 0xd20d85fdu, 0xa50ab56bu,
+	0x35b5a8fau, 0x42b2986cu, 0xdbbbc9d6u, 0xacbcf940u, 0x32d86ce3u, 0x45df5c75u, 0xdcd60dcfu, 0xabd13d59u,
+	0x26d930acu, 0x51de003au, 0xc8d75180u, 0xbfd06116u, 0x21b4f4b5u, 0x56b3c423u, 0xcfba9599u, 0xb8bda50fu,
+	0x2802b89eu, 0x5f058808u, 0xc60cd9b2u, 0xb10be924u, 0x2f6f7c87u, 0x58684c11u, 0xc1611dabu, 0xb6662d3du,
+	0x76dc4190u, 0x01db7106u, 0x98d220bcu, 0xefd5102au, 0x71b18589u, 0x06b6b51fu, 0x9fbfe4a5u, 0xe8b8d433u,
+	0x7807c9a2u, 0x0f00f934u, 0x9609a88eu, 0xe10e9818u, 0x7f6a0dbbu, 0x086d3d2du, 0x91646c97u, 0xe6635c01u,
+	0x6b6b51f4u, 0x1c6c6162u, 0x856530d8u, 0xf262004eu, 0x6c0695edu, 0x1b01a57bu, 0x8208f4c1u, 0xf50fc457u,
+	0x65b0d9c6u, 0x12b7e950u, 0x8bbeb8eau, 0xfcb9887cu, 0x62dd1ddfu, 0x15da2d49u, 0x8cd37cf3u, 0xfbd44c65u,
+	0x4db26158u, 0x3ab551ceu, 0xa3bc0074u, 0xd4bb30e2u, 0x4adfa541u, 0x3dd895d7u, 0xa4d1c46du, 0xd3d6f4fbu,
+	0x4369e96au, 0x346ed9fcu, 0xad678846u, 0xda60b8d0u, 0x44042d73u, 0x33031de5u, 0xaa0a4c5fu, 0xdd0d7cc9u,
+	0x5005713cu, 0x270241aau, 0xbe0b1010u, 0xc90c2086u, 0x5768b525u, 0x206f85b3u, 0xb966d409u, 0xce61e49fu,
+	0x5edef90eu, 0x29d9c998u, 0xb0d09822u, 0xc7d7a8b4u, 0x59b33d17u, 0x2eb40d81u, 0xb7bd5c3bu, 0xc0ba6cadu,
+	0xedb88320u, 0x9abfb3b6u, 0x03b6e20cu, 0x74b1d29au, 0xead54739u, 0x9dd277afu, 0x04db2615u, 0x73dc1683u,
+	0xe3630b12u, 0x94643b84u, 0x0d6d6a3eu, 0x7a6a5aa8u, 0xe40ecf0bu, 0x9309ff9du, 0x0a00ae27u, 0x7d079eb1u,
+	0xf00f9344u, 0x8708a3d2u, 0x1e01f268u, 0x6906c2feu, 0xf762575du, 0x806567cbu, 0x196c3671u, 0x6e6b06e7u,
+	0xfed41b76u, 0x89d32be0u, 0x10da7a5au, 0x67dd4accu, 0xf9b9df6fu, 0x8ebeeff9u, 0x17b7be43u, 0x60b08ed5u,
+	0xd6d6a3e8u, 0xa1d1937eu, 0x38d8c2c4u, 0x4fdff252u, 0xd1bb67f1u, 0xa6bc5767u, 0x3fb506ddu, 0x48b2364bu,
+	0xd80d2bdau, 0xaf0a1b4cu, 0x36034af6u, 0x41047a60u, 0xdf60efc3u, 0xa867df55u, 0x316e8eefu, 0x4669be79u,
+	0xcb61b38cu, 0xbc66831au, 0x256fd2a0u, 0x5268e236u, 0xcc0c7795u, 0xbb0b4703u, 0x220216b9u, 0x5505262fu,
+	0xc5ba3bbeu, 0xb2bd0b28u, 0x2bb45a92u, 0x5cb36a04u, 0xc2d7ffa7u, 0xb5d0cf31u, 0x2cd99e8bu, 0x5bdeae1du,
+	0x9b64c2b0u, 0xec63f226u, 0x756aa39cu, 0x026d930au, 0x9c0906a9u, 0xeb0e363fu, 0x72076785u, 0x05005713u,
+	0x95bf4a82u, 0xe2b87a14u, 0x7bb12baeu, 0x0cb61b38u, 0x92d28e9bu, 0xe5d5be0du, 0x7cdcefb7u, 0x0bdbdf21u,
+	0x86d3d2d4u, 0xf1d4e242u, 0x68ddb3f8u, 0x1fda836eu, 0x81be16cdu, 0xf6b9265bu, 0x6fb077e1u, 0x18b74777u,
+	0x88085ae6u, 0xff0f6a70u, 0x66063bcau, 0x11010b5cu, 0x8f659effu, 0xf862ae69u, 0x616bffd3u, 0x166ccf45u,
+	0xa00ae278u, 0xd70dd2eeu, 0x4e048354u, 0x3903b3c2u, 0xa7672661u, 0xd06016f7u, 0x4969474du, 0x3e6e77dbu,
+	0xaed16a4au, 0xd9d65adcu, 0x40df0b66u, 0x37d83bf0u, 0xa9bcae53u, 0xdebb9ec5u, 0x47b2cf7fu, 0x30b5ffe9u,
+	0xbdbdf21cu, 0xcabac28au, 0x53b39330u, 0x24b4a3a6u, 0xbad03605u, 0xcdd70693u, 0x54de5729u, 0x23d967bfu,
+	0xb3667a2eu, 0xc4614ab8u, 0x5d681b02u, 0x2a6f2b94u, 0xb40bbe37u, 0xc30c8ea1u, 0x5a05df1bu, 0x2d02ef8du
+};
+
+static xpd_u32 xpd_crc32_add(xpd_u32 crc, const void *p, unsigned long n)
+{
+	const unsigned char *b = p;
+
+	crc = ~crc;
+	while (n--)
+		crc = xpd_crc32_table[(crc ^ *b++) & 0xff] ^ (crc >> 8);
+	return ~crc;
+}
+
+static int xpd_ring_geometry(const struct xpd_hdr *h, unsigned slot, xpd_u64 hz)
+{
+	return h->magic == XPD_MAGIC && h->version == XPD_VERSION && h->rec_size == XPD_REC &&
+	    h->nrec == LINUX64_XPD_RING_NREC && h->cpu == slot && h->hz == hz;
+}
+
+static int xpd_put(struct xpd_logw *w, const void *p, xpd_u64 n, xpd_u64 at)
+{
+	long r;
+
+	if (at > w->size || n > w->size - at)
+		return -1;
+	r = fki_file_pwrite(w->file, p, (unsigned long)n, at);
+	return r == (long)n ? 0 : -1;
+}
+
+static unsigned xpd_scan_undeclared(unsigned char *rings, unsigned ncpu)
+{
+	unsigned u = 0;
+
+	for (unsigned c = ncpu; c < LINUX64_XPD_RINGS; c++) {
+		struct xpd_hdr *h = (struct xpd_hdr *)(rings + (u64_t)c * LINUX64_XPD_RING_BYTES);
+		if (READ_ONCE(h->magic) == XPD_MAGIC)
+			u++;
+	}
+	return u;
+}
+
+/* One block for a ring. Room for one empty final block per CPU stays reserved, however full the log gets. */
+static void xpd_block(struct xpd_logw *w, struct xpd_hdr *h, unsigned slot, xpd_u64 n, int final, xpd_u64 reserve)
+{
+	struct xpdl_blk b = { XPDB_MAGIC, w->nblocks, (xpd_u16)slot, final ? XPDL_F_FINAL : 0, 0,
+			      READ_ONCE(h->tail), READ_ONCE(h->dropped), READ_ONCE(h->nested), READ_ONCE(h->seq), 0,
+			      fki_counter(), 0, 0 };
+	xpd_u64 recbytes = n * XPD_REC;
+	xpd_u64 need = XPDL_BLK + recbytes;
+	xpd_u64 avail = w->off <= w->size ? w->size - w->off : 0;
+
+	if (w->status == XPDL_ST_RUNNING && (need > avail || reserve > avail - need))
+		w->status = XPDL_ST_FULL;
+	if (w->status != XPDL_ST_RUNNING) {
+		w->lost += n;
+		if (!final)
+			return;
+		n = 0;
+		recbytes = 0;
+	}
+	b.n = (xpd_u32)n;
+	b.crc = xpd_crc32_add(xpd_crc32_add(0, &b, 56), xpd_stage, recbytes);
+	if (xpd_put(w, &b, XPDL_BLK, w->off) || (recbytes && xpd_put(w, xpd_stage, recbytes, w->off + XPDL_BLK))) {
+		if (w->status == XPDL_ST_RUNNING)
+			w->status = XPDL_ST_IO_ERROR;
+		w->lost += n;
+		if (!final)
+			return;
+		n = 0;
+		recbytes = 0;
+		b.n = 0;
+		b.crc = xpd_crc32_add(0, &b, 56);
+		if (xpd_put(w, &b, XPDL_BLK, w->off))
+			return;
+	}
+	w->off += XPDL_BLK + recbytes;
+	w->nblocks++;
+}
+
+static void xpd_drain_slot(struct xpd_logw *w, struct xpd_hdr *h, unsigned slot, unsigned cpu, int final,
+			   xpd_u64 reserve, xpd_u64 hz, unsigned *bad_geometry)
+{
+	xpd_u64 n = 0;
+
+	if (!xpd_ring_geometry(h, slot, hz)) {
+		if (!(*bad_geometry & (1u << cpu)))
+			logkv("xnu: XPD ring geometry changed on cpu", (u64_t)cpu);
+		*bad_geometry |= 1u << cpu;
+		if (w->status == XPDL_ST_RUNNING)
+			w->status = XPDL_ST_IO_ERROR;
+	}
+	n = xpd_host_drain(h, xpd_stage, LINUX64_XPD_RING_NREC);
+	if (n || final)
+		xpd_block(w, h, slot, n, final, reserve);
+}
+
+/* X7: XPDL2, the sparse-CPU drain log of xpdl.md. The operator's pre-created file size is the hard bound. */
+static int xpd_drain_fn(void *arg)
+{
+	static struct xpdl_cpu tab[XNU_MAX_CPUS];
+	static int declared[LINUX64_CPU_SLOTS];
+	struct xpd_logw w = { 0 };
+	unsigned char *rings;
+	struct xpdl_hdr H;
+	unsigned ncpu, undeclared, bad_geometry = 0;
+	xpd_u64 hz, tbytes, reserve;
+	fki_u64 size;
+	void *f;
+	(void)arg;
+
+	f = fki_file_open(xpd_log, 1, &size);
+	if (!f) { logs("xnu: cannot open xpd_log (create the file first)"); return 0; }
+	w.file = f;
+	w.size = size;
+	rings = READ_ONCE(xpd_rings);
+	hz = fki_counter_frequency();
+	ncpu = READ_ONCE(xpd_cpus);
+	if (!rings || !hz || !ncpu || ncpu > XNU_MAX_CPUS) {
+		logs("xnu: XPD drain started without its fixed rings");
+		goto out;
+	}
+	for (unsigned s = 0; s < LINUX64_CPU_SLOTS; s++)
+		declared[s] = 0;
+	for (unsigned c = 0; c < ncpu; c++) {
+		xpd_u64 m = cpu_mpidr[c] & 0xffff;
+		unsigned s = LINUX64_CPU_SLOT(m);
+		struct xpd_hdr *h = (struct xpd_hdr *)(rings + (u64_t)c * LINUX64_XPD_RING_BYTES);
+
+		if (declared[s]) {
+			logkv("xnu: XPD CPU table slot is not distinct, cpu", (u64_t)c);
+			goto out;
+		}
+		if (!xpd_ring_geometry(h, s, hz)) {
+			logkv("xnu: XPD ring geometry mismatch on cpu", (u64_t)c);
+			goto out;
+		}
+		declared[s] = 1;
+		tab[c] = (struct xpdl_cpu){ m, (xpd_u16)s, (xpd_u16)c, (xpd_u16)h->cpu,
+					    h->magic == XPD_MAGIC ? XPDL_F_RING_ON : 0 };
+	}
+	undeclared = xpd_scan_undeclared(rings, ncpu);
+	tbytes = ((xpd_u64)sizeof(tab[0]) * ncpu + 63) / 64 * 64;
+	reserve = (xpd_u64)XPDL_BLK * ncpu;
+	if (w.size < XPDL_HDR + tbytes + reserve) {
+		logs("xnu: xpd_log is smaller than its header, CPU table and final blocks");
+		goto out;
+	}
+	H = (struct xpdl_hdr){ XPDL_MAGIC, 2, XPDL_HDR, XPDL_BLK, XPD_REC, (xpd_u16)ncpu, (xpd_u16)undeclared,
+			       LINUX64_XPD_RING_BYTES, hz, fki_counter(), 0, XPDL_ST_RUNNING, 0, 0 };
+	if (fki_file_pwrite(f, &H, XPDL_HDR, 0) != XPDL_HDR ||
+	    fki_file_pwrite(f, tab, sizeof(tab[0]) * ncpu, XPDL_HDR) != (long)(sizeof(tab[0]) * ncpu)) {
+		logs("xnu: cannot write the XPD log header or CPU table");
+		goto out;
+	}
+	w.off = XPDL_HDR + tbytes;
+	while (!fki_thread_should_stop()) {
+		fki_usleep(400, 500);
+		for (unsigned c = 0; c < ncpu; c++) {
+			struct xpd_hdr *h = (struct xpd_hdr *)(rings + (u64_t)c * LINUX64_XPD_RING_BYTES);
+			xpd_drain_slot(&w, h, tab[c].slot, c, 0, reserve, hz, &bad_geometry);
+		}
+	}
+	for (unsigned c = 0; c < ncpu; c++) {
+		struct xpd_hdr *h = (struct xpd_hdr *)(rings + (u64_t)c * LINUX64_XPD_RING_BYTES);
+		xpd_drain_slot(&w, h, tab[c].slot, c, 1, reserve - (xpd_u64)(c + 1) * XPDL_BLK, hz, &bad_geometry);
+	}
+	if (w.status == XPDL_ST_RUNNING)
+		w.status = w.lost ? XPDL_ST_FULL : XPDL_ST_CLOSED;
+	H.end_tc = fki_counter();
+	H.status = w.status;
+	H.nblocks = w.nblocks;
+	H.lost = w.lost;
+	undeclared |= xpd_scan_undeclared(rings, ncpu);
+	H.undeclared = (xpd_u16)undeclared;
+	if (xpd_put(&w, &H, XPDL_HDR, 0))
+		logs("xnu: XPD log header rewrite failed; the log is not finalized");
+	{
+		long sr = fki_file_sync_task(f);
+		if (sr < 0)
+			logkv("xnu: XPD log sync failed, errno", (u64_t)-sr);
+	}
+out:
+	fki_file_close(f);
+	return 0;
+}
+
 static int monitor_fn(void *arg)
 {
 	static const struct { int i; const char *name; } dec[] = {
@@ -1649,7 +2212,7 @@ static int monitor_fn(void *arg)
 			((volatile unsigned long *)xnu_dbg)[LINUX64_CTR_DUMP_REQ] = 1;
 			dump_threads = 0;
 		}
-		{	/* a CPU in XNU that has not called the host for 2 s holds its Linux CPU with interrupts masked */
+		{	/* a CPU silent for 2 s holds its Linux CPU in XNU, or waits inside a host call with XNU unable to take anything meanwhile */
 			static unsigned long seen[XNU_MAX_CPUS], still[XNU_MAX_CPUS];
 			for (int c = 0; c < cpus && xnu_dbg; c++) {
 				unsigned s = LINUX64_CPU_SLOT(cpu_mpidr[c]);
@@ -1658,10 +2221,16 @@ static int monitor_fn(void *arg)
 					struct xnu_world *w = xnu_worlds[s];
 					unsigned long fp = w->xnu_regs[10];
 					{
-						char ab[160]; char *q = ab;
+						char ab[256]; char *q = ab;
+						int in_call = cpu_hot[s].in_call;
 						put_str(&q, "xnu: XNU CPU "); q = put_dec(q, (unsigned long)c);
-						put_str(&q, " made no host call for 2 s (its Linux CPU held, interrupts masked); last call ");
-						q = put_dec(q, cpu_hot[s].last_call); put_str(&q, cpu_hot[s].in_call ? " (inside it)" : " (back in XNU)");
+						if (in_call) {
+							put_str(&q, " inside host call "); q = put_dec(q, cpu_hot[s].last_call);
+							put_str(&q, " for 2 s (its Linux thread may be asleep in the host; the XNU CPU takes no interrupt or cross-call meanwhile)");
+						} else
+							put_str(&q, " made no host call for 2 s (its Linux CPU held, interrupts masked)");
+						put_str(&q, "; last call ");
+						q = put_dec(q, cpu_hot[s].last_call); put_str(&q, in_call ? " (inside it)" : " (back in XNU)");
 						*q = 0;
 						logs_alert(ab);
 					}
@@ -1945,7 +2514,7 @@ static void log_sha256(const char *prefix, const unsigned char d[32])
 		line[p++] = hex[d[i] & 0xf];
 	}
 	line[p++] = '\n';
-	fki_log(line, p);
+	xlog(line, p, 0);
 }
 
 static void el0_patch_macho_sections(const struct xnu_image *im, const struct mh64 *mh,
@@ -2200,8 +2769,38 @@ static void el0_patch_image(struct xnu_image *im)
 	}
 }
 
+/*
+ * An address in XNU's image (its static data) as Linux's linear map has it: the bootstrap window maps the image 1:1 from
+ * window_base onto the region, and XNU keeps it there. For the helpers on Linux's CPUs (the monitor), which are not on
+ * the page tables of a slot other than 0. 0 for an address outside the region.
+ */
+static u64_t xnu_static_lin(u64_t va)
+{
+	if (mode != 3 || el0_mode) return va;	/* (no slots there: XNU's addresses are Linux's everywhere) */
+	if (!va || va < window_base || va - window_base >= img.region.size) return 0;
+	return (u64_t)img.region.va + (va - window_base);
+}
+
+static void helpers_stop(void)
+{
+	fki_thread_stop(dk_sync_thread);
+	dk_sync_thread = 0;
+	fki_thread_stop(monitor);
+	monitor = 0;
+	fki_thread_stop(fb_thread);
+	fb_thread = 0;
+	fki_thread_stop(xpd_thread);
+	xpd_thread = 0;
+	WRITE_ONCE(xpd_rings, 0);
+	xpd_cpus = 0;
+	for (unsigned s = 0; s < LINUX64_CPU_SLOTS; s++)
+		WRITE_ONCE(xpd_ring_of_slot[s], 0);
+}
+
 static int enter_arm_init(struct boot_args_v2 *ba)
 {
+	unsigned char *xpd_map = 0;
+
 	if (img.filetype == MH_FILESET) {
 		/* kernel collection at its link address: XNU applies the chained fixups itself; nothing slides */
 		if (img.slide) { logs("xnu: a kernel collection must not slide"); return -22; }
@@ -2288,7 +2887,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			logs("xnu: ignoring invalid _linux64_dbg symbol");
 			a_dbg = 0;
 		}
-		xnu_dbg = (const unsigned long *)a_dbg;
+		xnu_dbg = (const unsigned long *)xnu_static_lin(a_dbg);
 
 		u64_t a_stat = macho_sym(&img, "_linux64_el0_stat");
 		if (a_stat && ((a_stat & 7) ||
@@ -2297,16 +2896,106 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			logs("xnu: ignoring invalid _linux64_el0_stat symbol");
 			a_stat = 0;
 		}
-		xnu_el0_stat = (const unsigned long *)a_stat;
+		xnu_el0_stat = (const unsigned long *)xnu_static_lin(a_stat);
 	}
-	{	/* the helpers run where XNU does not: a CPU running XNU lets Linux in only at XNU's calls into the host */
-		int host_cpu = cpus < fki_num_cpus() ? cpus : fki_num_cpus() - 1;
+	if (xpd_log) {
+		u64_t a_xpd = macho_sym(&img, "_linux64_xpd"), a_xpd_map = macho_sym(&img, "_linux64_xpd_map");
+		if (!a_xpd || !a_xpd_map) {
+			logs("xnu: _linux64_xpd or _linux64_xpd_map missing (kernel without the XPD patch?)");
+			return -22;
+		}
+		if ((a_xpd & 63) ||
+		    !va_in_loaded_segs_prot(&img, a_xpd, (u64_t)LINUX64_XPD_RINGS * LINUX64_XPD_RING_BYTES, 3) ||
+		    !va_in_loaded_segs_prot(&img, a_xpd_map, LINUX64_CPU_SLOTS, 3)) {
+			logs("xnu: _linux64_xpd or _linux64_xpd_map invalid (alignment, size or segment permissions)");
+			return -22;
+		}
+		unsigned char *rings = (unsigned char *)xnu_static_lin(a_xpd);
+		fki_u64 hz = fki_counter_frequency();
+		xpd_map = (unsigned char *)xnu_static_lin(a_xpd_map);
+		if (!rings || ((u64_t)rings & 63) || !xpd_map) {
+			logs("xnu: XPD storage is outside the memory xnu.ko can initialize");
+			return -22;
+		}
+		if (!hz) {
+			logs("xnu: the host counter frequency is zero");
+			return -22;
+		}
+		if (cpus > LINUX64_XPD_RINGS) {
+			logs("xnu: XPD tracing refuses more CPUs than its rings");
+			return -22;
+		}
+		for (unsigned c = 0; c < LINUX64_XPD_RINGS; c++) {
+			struct xpd_hdr *h = (struct xpd_hdr *)(rings + (u64_t)c * LINUX64_XPD_RING_BYTES);
+			if (h->magic || h->version || h->rec_size || h->nrec || h->cpu || h->head || h->tail ||
+			    h->dropped || h->nested || h->hz || h->seq || h->busy) {
+				logs("xnu: XPD ring storage is not zero-filled");
+				return -22;
+			}
+		}
+		for (unsigned s = 0; s < LINUX64_CPU_SLOTS; s++) {
+			if (xpd_map[s]) {
+				logs("xnu: XPD slot map is not zero-filled");
+				return -22;
+			}
+		}
+		for (int c = 0; c < cpus; c++) {
+			unsigned s = LINUX64_CPU_SLOT(cpu_mpidr[c]);
+			struct xpd_hdr *h = (struct xpd_hdr *)(rings + (u64_t)c * LINUX64_XPD_RING_BYTES);
+			if (s >= LINUX64_CPU_SLOTS || xpd_ring_of_slot[s] ||
+			    xpd_init(h, LINUX64_XPD_RING_BYTES, s, hz) || !xpd_ring_geometry(h, s, hz)) {
+				logs("xnu: XPD ring initialization failed");
+				return -22;
+			}
+			xpd_ring_of_slot[s] = (unsigned char)(c + 1);
+			XPD_STORE_REL(&xpd_map[s], (xpd_u8)(c + 1));
+		}
+		xpd_cpus = cpus;
+		WRITE_ONCE(xpd_rings, rings);
+	}
+	{
+		/*
+		 * The helpers run on the first CPU XNU does not run on; when XNU has all of the slot's CPUs (mode 3 at EL1
+		 * claims exactly cpus), on its last one, which they share with XNU CPU cpus-1 and get only while that CPU is
+		 * in the host (idle, a host call). monitor_cpu may move the monitor elsewhere; the flush's thread never uses
+		 * it, so a monitor outside the slot does not keep the disk flush from starting. The XPD drain is not one of
+		 * them: it reads the rings through the linear map and writes a file, never XNU's window, so it runs on a Linux
+		 * CPU no slot claimed, at SCHED_FIFO (fki_thread_start_host), and does not wait for an XNU CPU to come into
+		 * the host.
+		 */
+		int host_cpu = cpus < fki_num_cpus_s(xnu_gslot) ? cpus : fki_num_cpus_s(xnu_gslot) - 1;
 		if (monitor_cpu == -2)
 			monitor_cpu = host_cpu;
+		if (dk_file) {
+			dk_sync_thread = fki_thread_start_s(xnu_gslot, dk_sync_fn, 0, host_cpu, "xnu-dsync");
+			if (!dk_sync_thread) { logs("xnu: cannot make the disk flush's thread"); helpers_stop(); return -12; }
+		}
 		if (xnu_dbg && monitor_cpu >= 0)
-			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
+			monitor = fki_thread_start_s(xnu_gslot, monitor_fn, 0, monitor_cpu, "xnu-monitor");
 		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va)
-			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+			fb_thread = fki_thread_start_s(xnu_gslot, fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+		if (xpd_log && xpd_rings) {
+			int xpd_cpu = -1;
+
+			xpd_thread = fki_thread_start_host(xpd_drain_fn, 0, 1, &xpd_cpu, "xnu-xpd");
+			if (!xpd_thread) { logs("xnu: cannot make the XPD drain thread"); helpers_stop(); return -12; }
+			{
+				char line[40], digits[5];
+				int n = xpd_cpu, nd = 0, nl = 0;
+				const char *p = "xnu: xnu-xpd on cpu ";
+
+				do {
+					digits[nd++] = '0' + n % 10;
+					n /= 10;
+				} while (n);
+				while (*p) line[nl++] = *p++;
+				while (nd) line[nl++] = digits[--nd];
+				p = " rt 1";
+				while (*p) line[nl++] = *p++;
+				line[nl] = 0;
+				logs(line);
+			}
+		}
 	}
 	{
 		u64_t a_kf = macho_sym(&img, "_linux64_kernel_fault");
@@ -2329,11 +3018,10 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		 * over (fki's probe on Linux's fault path did not register on this kernel) the first one is a Linux oops with
 		 * XNU's keys and stack live: XNU is not started there.
 		 */
-		int ferr = fki_fault_register(0xffffffe000000000ULL, 0xfffffffc00000000ULL, xnu_fault);
+		int ferr = fki_fault_register_s(xnu_gslot, 0xffffffe000000000ULL, 0xfffffffc00000000ULL, xnu_fault);
 		if (ferr) {
 			logkv("xnu: the host cannot forward XNU's kernel faults: not starting, err", (u64_t)ferr);
-			fki_thread_stop(monitor); monitor = 0;
-			fki_thread_stop(fb_thread); fb_thread = 0;
+			helpers_stop();
 			return ferr;
 		}
 		logs("xnu: kernel faults on XNU addresses go to XNU's vm_fault");
@@ -2354,6 +3042,20 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		 */
 		xnu_W.xnu_tcr = tcr & ~(1ULL << 22);
 		xnu_W.xnu_ttbr0 = ttbr0;
+		if (g_s == 14) {
+			/*
+			 * 16 KB granule: XNU's user pmaps are 3-level from a 2048-entry L1 root over 47 bits (T0SZ 17, TG0 16 KB as
+			 * Linux's TG0 already is), not Linux's 4-level T0SZ 16. Until XNU's first pmap switch TTBR0 is an empty L1
+			 * table: Linux's own TTBR0 is a 2-entry L0, which a 3-level walk would take for an L1.
+			 */
+			xnu_W.xnu_tcr = (tcr & ~((1ULL << 22) | 0x3fULL)) | 17ULL;
+			if (!empty_ttbr0.va) {
+				int e = fki_contig_alloc_s(xnu_gslot, g_page, &empty_ttbr0);
+				if (e) { empty_ttbr0.va = 0; logs("xnu: no page for XNU's first TTBR0"); fki_fault_unregister_s(xnu_gslot); helpers_stop(); return e; }
+			}
+			xnu_W.xnu_ttbr0 = empty_ttbr0.pa;
+			logkv("xnu: XNU TCR_EL1 (16 KB granule, T0SZ 17)", xnu_W.xnu_tcr);
+		}
 	}
 	a_cpu_entry = macho_sym(&img, "_linux64_cpu_entry");
 	if (a_cpu_entry && ((a_cpu_entry & 3) || !va_in_loaded_segs_prot(&img, a_cpu_entry, 4, 5))) {
@@ -2369,8 +3071,20 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	if (cpus > 1 && !a_cpu_entry) { logs("xnu: kernel without linux64_cpu_entry: one CPU"); cpus = 1; }
 	for (int c = 1; c < cpus; c++) {	/* each secondary CPU's host thread, waiting for XNU to start that CPU */
 		cpu_start_arg[c] = 0;
-		cpu_thread[c] = fki_thread_start(cpu_fn, (void *)(unsigned long)c, c, "xnu-cpu");
+		cpu_thread[c] = fki_thread_start_s(xnu_gslot, cpu_fn, (void *)(unsigned long)c, c, "xnu-cpu");
 		if (!cpu_thread[c]) { logkv("xnu: cannot make a thread for CPU, running with CPUs below it:", (u64_t)c); cpus = c; }
+	}
+	if (xpd_log && xpd_cpus != cpus) {
+		logs("xnu: XPD tracing refuses a CPU set change after ring initialization");
+		for (int s = 0; xpd_map && s < LINUX64_CPU_SLOTS; s++) xpd_map[s] = 0;
+		if (!el0_mode) fki_fault_unregister_s(xnu_gslot);
+		for (int c = 1; c < xpd_cpus; c++) {
+			fki_thread_stop(cpu_thread[c]);
+			cpu_thread[c] = 0;
+			cpu_running[c] = 0;
+		}
+		helpers_stop();
+		return -22;
 	}
 	logs("xnu: entering arm_init");
 	stop_state = STOP_ACTIVE_ONE;
@@ -2380,7 +3094,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	stop_run = 1;		/* the other CPUs end at their next call into the host (kicked out of idle) */
 	stop_commit();
 	for (int c = 1; c < cpus; c++) {
-		for (int t = 0; cpu_running[c] && t < 500; t++) { fki_kick_cpu(c); fki_msleep(10); }
+		for (int t = 0; cpu_running[c] && t < 500; t++) { fki_kick_cpu_s(xnu_gslot, c); fki_msleep(10); }
 		if (cpu_running[c]) logkv("xnu: CPU did not leave XNU in 5 s:", (u64_t)c);
 		fki_thread_stop(cpu_thread[c]);
 		cpu_thread[c] = 0;
@@ -2389,12 +3103,10 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	xnu_ipi_pending = 0;
 	xnu_chans_close();
 	if (!el0_mode)
-		fki_fault_unregister();
+		fki_fault_unregister_s(xnu_gslot);
 	logkv("xnu: kernel faults forwarded to XNU", kfaults);
-	fki_thread_stop(monitor);
-	monitor = 0;
-	fki_thread_stop(fb_thread);
-	fb_thread = 0;
+	/* wait for a running fsync before dk_file is closed */
+	helpers_stop();
 	logkv(r ? "xnu: run ended by stage hook, r =" : "xnu: arm_init returned (unexpected), r =", (u64_t)r);
 	return 0;
 }
@@ -2417,52 +3129,93 @@ static int run_m2a(void)
 static int run_m2b(void)
 {
 	u64_t image_size = img.vmhigh - img.vmlow;
-	if (img.vmlow < 0xffffffe000000000ULL) { logs("xnu: unexpected link address"); return -22; }
-	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
+	if (img.vmlow < XNU_VA_LO || img.vmhigh > XNU_VA_HI) { logs("xnu: unexpected link address"); return -22; }
+	window_base = img.vmlow & ~(g_block - 1);
+	u64_t image_off = img.vmlow - window_base;
 	u64_t want = image_off + image_size + 0x60000 + BOOT_EXTRA + ((u64_t)ram_mb << 20);
-	int err = fki_contig_alloc(want, &img.region);
-	if (err) { logkv("xnu: contiguous allocation failed, err", (u64_t)err); return err; }
+	int err = fki_contig_alloc_s(xnu_gslot, want, &img.region);
+	if (err) { img.region.va = 0; logkv("xnu: contiguous allocation failed, err", (u64_t)err); return err; }
 	logkv("xnu: contiguous DRAM at phys", img.region.pa);
 	logkv("xnu: contiguous DRAM size", img.region.size);
-	if (img.region.pa & 0x1fffff) { logs("xnu: region not 2 MiB aligned"); return -22; }
+	if (img.region.pa & (g_block - 1)) { logkv("xnu: region not aligned to the L2 block size", g_block); return -22; }
 
-	err = fki_contig_alloc(4096, &l2page);
-	if (err) return err;
-	unsigned long long *l2 = l2page.va;
-	unsigned first = (XNU_WINDOW_BASE >> 21) & 511;
+	unsigned long long *l1; fki_u64 l1pa;
+	err = fki_window_l1_s(xnu_gslot, window_base, &l1, &l1pa);
+	if (err) { logs("xnu: no L1 table for the top window"); return err; }
+	unsigned idx = (window_base >> g_l1s) & (g_n - 1);
+	unsigned first = (window_base >> g_l2s) & (g_n - 1);
+	u64_t slot_va = window_base & ~((1ULL << g_l1s) - 1);
+	/* XNU's L2 entries in the window's L1 slot: up to VM_MAX_KERNEL_ADDRESS (16 KB: [0, 1536) of 0xfffffff000000000's) */
+	unsigned hi = g_n;
+	if (XNU_VA_HI - slot_va < ((u64_t)g_n << g_l2s)) hi = (unsigned)((XNU_VA_HI - slot_va) >> g_l2s);
 	/*
-	 * One bootstrap L2 table: map what fits in the window's 1 GiB L1 slot. XNU only touches the image, the
-	 * boot data and its first bootstrap allocations before it hands us its own kernel L1 entries (stage 210),
-	 * which map all of its DRAM, so DRAM beyond the slot needs no bootstrap mapping.
+	 * The bootstrap mapping: L2 blocks over what fits in the window's L1 slot. XNU only touches the image, the boot data
+	 * and its first bootstrap allocations before it hands us its own kernel L1 entries (LINUX64_CALL_KERNEL_TABLES), which
+	 * map all of its DRAM, so DRAM beyond the slot needs no bootstrap mapping.
 	 */
-	u64_t boot_map = img.region.size;
-	if (boot_map > ((u64_t)(512 - first) << 21)) boot_map = (u64_t)(512 - first) << 21;
+	u64_t boot_map = img.region.size & ~(g_block - 1);
+	if (first >= hi) { logs("xnu: the image is above XNU's kernel VA range"); return -22; }
+	if (boot_map > ((u64_t)(hi - first) << g_l2s)) boot_map = (u64_t)(hi - first) << g_l2s;
 	if (boot_map < image_off + image_size + 0x60000 + BOOT_EXTRA + (64ULL << 20)) {
 		logs("xnu: image and boot data do not fit in the bootstrap window"); return -22;
 	}
-	logkv("xnu: bootstrap window base", XNU_WINDOW_BASE);
+	logkv("xnu: translation granule shift", g_s);
+	logkv("xnu: bootstrap window base", window_base);
 	logkv("xnu: bootstrap window bytes", boot_map);
-	for (u64_t o = 0; o < boot_map; o += 0x200000) {
-		/* 2 MiB block: normal WB (AttrIdx 0 in Linux's MAIR), inner shareable, AF, EL1 RWX, UXN */
-		l2[first + (o >> 21)] = (img.region.pa + o) | (1ULL << 54) | (1ULL << 10) | (3ULL << 8) | 1;
-	}
-	unsigned long long *l1; fki_u64 l1pa;
-	err = fki_window_l1(XNU_WINDOW_BASE, &l1, &l1pa);
-	if (err) { logs("xnu: no L1 table for the top window"); return err; }
-	unsigned idx = (XNU_WINDOW_BASE >> 30) & 511;
 	logkv("xnu: top window L1 table at phys", l1pa);
 	logkv("xnu: L1 slot", idx);
-	if (l1[idx]) { logkv("xnu: L1 slot already used by Linux:", l1[idx]); return -16; }
-	window_slot = &l1[idx];
 	window_l1 = l1;
-	window_owned[idx] = 1;
-	fki_window_set(window_slot, l2page.pa | 3);
-	logs("xnu: bootstrap window mapped");
+	/* L2 block: normal WB (AttrIdx 0 in Linux's MAIR), inner shareable, AF, EL1 RWX, UXN */
+#define BOOT_BLOCK(o) ((img.region.pa + (o)) | (1ULL << 54) | (1ULL << 10) | (3ULL << 8) | 1)
+	u64_t l1e = l1[idx];
+	if (!l1e) {
+		/* the slot is empty (4 KB granule: a 1 GiB slot of its own): a bootstrap L2 table of ours */
+		err = fki_contig_alloc_s(xnu_gslot, g_page, &l2page);
+		if (err) { l2page.va = 0; return err; }
+		unsigned long long *l2 = l2page.va;
+		for (u64_t o = 0; o < boot_map; o += g_block)
+			l2[first + (o >> g_l2s)] = BOOT_BLOCK(o);
+		window_slot = &l1[idx];
+		window_owned[idx] = 1;
+		fki_window_set(window_slot, l2page.pa | 3);
+		logs("xnu: bootstrap window mapped");
+	} else if ((l1e & 3) == 3 && g_s == 14) {
+		/* Linux's (16 KB granule: XNU's top 48 GiB share a 64 GiB slot with Linux's PCI I/O and fixmap) */
+		logkv("xnu: L1 slot shared with Linux, its descriptor", l1e);
+		shared_idx = idx;
+		shared_va = slot_va;
+		shared_hi = hi;
+		shared_state = SHARED_BOOT;
+		for (u64_t o = 0; o < boot_map; o += g_block) {
+			err = fki_window_l2_set_s(xnu_gslot, window_base + o, BOOT_BLOCK(o));
+			if (err) {
+				logkv("xnu: bootstrap L2 entry in use by Linux, index", first + (o >> g_l2s));
+				return err;
+			}
+			boot_count++;
+		}
+		logkv("xnu: bootstrap window mapped in Linux's L2 table, blocks", boot_count);
+	} else {
+		logkv("xnu: L1 slot already used by Linux:", l1e);
+		return -16;
+	}
+#undef BOOT_BLOCK
 
-	unsigned char *base = (unsigned char *)XNU_WINDOW_BASE;
+	unsigned char *base = (unsigned char *)window_base;
 	err = macho_copy(&img, base + image_off);
 	if (err) { logkv("xnu: macho_copy failed, err", (u64_t)err); return err; }
 	img.slide = 0;
+	{	/* the granule XNU was built for: its page tables are the hardware's, so it has to be the host's */
+		u64_t gs = macho_sym(&img, "_linux64_granule_shift");
+		if (gs) {
+			unsigned v = *(volatile unsigned int *)gs;
+			logkv("xnu: XNU built for granule shift", v);
+			if (v != g_s) { logs("xnu: XNU was built for another translation granule than the host's: refusing"); return -22; }
+		} else if (g_s != 12) {
+			logs("xnu: XNU without linux64_granule_shift (a 4 KB build) on a 16 KB host: refusing (IMAGE=xnu/kc16k.bin)");
+			return -22;
+		}
+	}
 	struct boot_args_v2 *ba = build_boot(base, img.region.pa, img.region.size, image_off, image_size);
 	if (!ba) return -22;
 	return enter_arm_init(ba);
@@ -2527,9 +3280,23 @@ static void xnu_cleanup(void)
 			cpu_hot[i].utcb_disable_jop = -1;
 		}
 	}
+	/* the shared L1 entry is never cleared (it is Linux's): adopted, it goes back to Linux's exact descriptor; at
+	 * bootstrap only our blocks leave its table */
+	if (shared_state == SHARED_ADOPTED) {
+		fki_window_l2_restore_s(xnu_gslot, shared_va, adopted_l2_va, saved_l1_desc, 0, shared_hi);
+		if (window_l1 && window_l1[shared_idx] != saved_l1_desc) logs("xnu: shared L1 slot NOT back to the saved descriptor");
+		adopted_l2_va = 0;
+	} else if (shared_state == SHARED_BOOT) {
+		for (unsigned k = 0; k < boot_count; k++)
+			if (fki_window_l2_set_s(xnu_gslot, window_base + (u64_t)k * g_block, 0))
+				logkv("xnu: could not clear bootstrap block", k);
+	}
+	shared_state = SHARED_NONE;
+	boot_count = 0;
 	if (window_l1) {
 		int last = -1;
-		for (int i = 0; i < 512; i++) if (window_owned[i]) { window_l1[i] = 0; window_owned[i] = 0; last = i; }
+		for (unsigned i = 0; i < g_n && i < sizeof(window_owned); i++)
+			if (window_owned[i]) { window_l1[i] = 0; window_owned[i] = 0; last = (int)i; }
 		if (last >= 0) fki_window_set(&window_l1[last], 0);
 		window_l1 = 0;
 		window_slot = 0;
@@ -2548,17 +3315,21 @@ static void xnu_cleanup(void)
 	img.region.handle = 0;
 	l2page.va = 0;
 	l2page.handle = 0;
+	if (empty_ttbr0.va) { fki_contig_free(&empty_ttbr0); empty_ttbr0.va = 0; empty_ttbr0.handle = 0; }
 	if (blob) { fki_blob_put(blob); blob = 0; }
 	if (rd_blob) { fki_blob_put(rd_blob); rd_blob = 0; }
 	if (tc_blob) { fki_blob_put(tc_blob); tc_blob = 0; }
 	if (hd_file) { fki_file_close(hd_file); hd_file = 0; }
 	if (ks_file) { fki_file_close(ks_file); ks_file = 0; }
+	fki_thread_stop(dk_sync_thread);
+	dk_sync_thread = 0;
 	if (dk_file) { fki_file_close(dk_file); dk_file = 0; }
 	xnu_host_events = 0;
 	xnu_ipi_pending = 0;
 	xnu_chans_close();
-	if (console_open) { fki_chan_close(CONSOLE_CHAN); console_open = 0; }
+	if (console_open) { fki_chan_close_s(xnu_gslot, CONSOLE_CHAN); console_open = 0; }
 	if (in_file) { fki_file_close(in_file); in_file = 0; }
+	if (slot_attached) { fki_slot_detach(xnu_gslot); slot_attached = 0; }	/* its window is gone above */
 }
 
 static int __init xnu_init(void)
@@ -2569,6 +3340,15 @@ static int __init xnu_init(void)
 
 	if (fki_version() != FKI_VERSION)
 		return -22;
+	g_s = fki_page_shift();
+	if (g_s != 12 && g_s != 14) { logkv("xnu: unsupported host translation granule shift (4 KB or 16 KB pages)", g_s); return -22; }
+	g_n = 1U << (g_s - 3);
+	g_l2s = g_s + (g_s - 3);
+	g_l1s = g_s + 2 * (g_s - 3);
+	g_page = 1ULL << g_s;
+	g_block = 1ULL << g_l2s;
+	xnu_l1_first = (unsigned)((XNU_VA_LO >> g_l1s) & (g_n - 1));
+	xnu_l1_last = (unsigned)(((XNU_VA_HI - 1) >> g_l1s) & (g_n - 1));
 	/* (up to 65536 was taken, and the hosted kernel panicked on the memory once the host had found it) */
 	if (ram_mb <= 0 || (u64_t)ram_mb << 20 >= XNU_MEM_MAX) {
 		logkv("xnu: ram_mb must be 1 or more, and less than (MiB)", XNU_MEM_MAX >> 20);
@@ -2580,6 +3360,7 @@ static int __init xnu_init(void)
 		return -22;
 	}
 	el0_mode = !!(fki_caps() & FKI_CAP_EL0);
+	if (el0_mode && g_s != 12) { logs("xnu: the EL0 host runs XNU on a 4 KB granule only"); return -95; }
 	logkv("xnu: FKI caps", fki_caps());
 	if (el0_mode && !(fki_caps() & FKI_CAP_PAC)) {
 		logs("xnu: EL0 mode requires FKI_CAP_PAC");
@@ -2596,7 +3377,7 @@ static int __init xnu_init(void)
 		err = fki_blob_get(trustcache, &tc_data, &tc_size, &tc_blob);
 		if (err) { logkv("xnu: cannot read the trust cache, err", (u64_t)err); goto fail; }
 	}
-	err = fki_chan_open(CONSOLE_CHAN);	/* (only what is written after the load: an end that opens has nothing to read) */
+	err = fki_chan_open_s(xnu_gslot, CONSOLE_CHAN);	/* (only what is written after the load: an end that opens has nothing to read) */
 	if (err) { logkv("xnu: cannot open the console's channel, err", (u64_t)err); goto fail; }
 	console_open = 1;
 	if (keystore) {
@@ -2642,6 +3423,23 @@ static int __init xnu_init(void)
 	fki_random(&xnu_user_keys, sizeof(xnu_user_keys));
 	xnu_user_keys.sctlr_en = ~0ULL;
 
+	if (mode == 3 && !el0_mode) {
+		/* the slot's CPUs (fki.h: fki_slot_attach), then this task on its first one: XNU's addresses are there */
+		int n = cpus < 1 ? 1 : cpus > XNU_MAX_CPUS ? XNU_MAX_CPUS : cpus;
+		if (!xnu_gslot && !cpu_list_n && n > fki_num_cpus_s(0)) n = fki_num_cpus_s(0);
+		if (cpu_list_n && cpu_list_n != cpus) { logs("xnu: cpu_list names one Linux CPU for each of cpus"); err = -22; goto fail; }
+		if (xnu_gslot && !cpu_list_n) { logs("xnu: a slot other than 0 runs on the CPUs in cpu_list"); err = -22; goto fail; }
+		err = fki_slot_attach(xnu_gslot, cpu_list_n ? cpu_list : 0, n, XNU_VA_LO, XNU_VA_HI);
+		if (err) { logkv("xnu: guest slot not attached (its CPUs), err", (u64_t)err); goto fail; }
+		slot_attached = 1;
+		logkv("xnu: guest slot", (u64_t)xnu_gslot);
+		err = fki_bind_cpu_s(xnu_gslot, 0);
+		if (err) { logkv("xnu: cannot move to the slot's first CPU, err", (u64_t)err); goto fail; }
+	} else if (xnu_gslot) {
+		logs("xnu: a slot other than 0 is mode=3 on a host at EL1");
+		err = -22;
+		goto fail;
+	}
 	err = mode == 1 ? run_m1() : mode == 3 ? (el0_mode ? run_m2b_el0() : run_m2b()) : run_m2a();
 	if (err)
 		goto fail;

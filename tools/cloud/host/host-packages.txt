@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The host's Ubuntu packages, one per line, installed by host-packages.sh; @KERNEL@ is replaced with `uname -r`.
+# llvm-21 clang-21 lld-21 are in Ubuntu 26.04's own archive; where they are not (Ubuntu 24.04), host-llvm-repo.sh adds
+# apt.llvm.org's repository first. scripts/vm-xnu-build.sh installs nothing itself: it checks that the tools it calls
+# are there.
+
+# toolchain and XNU build (scripts/vm-xnu-build.sh)
+build-essential
+autoconf
+automake
+libtool
+pkg-config
+git
+python3
+python3-yaml
+python3-packaging
+cmake
+ninja-build
+meson
+bison
+flex
+m4
+unifdef
+tcsh
+pax
+libbsd-dev
+uuid-dev
+libssl-dev
+zlib1g-dev
+cpio
+xz-utils
+zstd
+libmd-dev
+7zip
+llvm-21
+clang-21
+lld-21
+# llvm-21-dev (libLTO.so, for cctools-port's ld64) and clang-tools-21: recommended by clang-21 and llvm-21, which
+# host-packages.sh installs without recommendations; the toolchain build that passed had both
+llvm-21-dev
+clang-tools-21
+
+# kernelcache unpacking: an LZFSE payload (scripts/apple-kc/im4p.py)
+lzfse
+
+# 16 KB host kernel build (tools/cloud/host/build-host-k16.sh)
+bc
+libelf-dev
+dwarves
+kmod
+rsync
+curl
+
+# disk factory (tools/cloud/vm/build-disk-linux.sh)
+gdisk
+util-linux
+mount
+
+# guest network and the runner pool (scripts/vm-net-up.sh, scripts/xnu-runnerd, scripts/xnu-ci)
+dnsmasq-base
+jq
+sqlite3
+iptables
+dmsetup
+ethtool
+
+# the GPU bundle build (tools/cloud/vm/build-gpu-bundle-linux.sh refuses to start without glslangValidator and mako)
+glslang-tools
+python3-mako
+
+# the running kernel's headers, for building fki.ko and xnu.ko against it; host-packages.sh leaves this line out when
+# /lib/modules/RELEASE/build/Makefile already exists (a self-built kernel's build tree, which no archive packages, or
+# the stock image's preinstalled headers)
+linux-headers-@KERNEL@

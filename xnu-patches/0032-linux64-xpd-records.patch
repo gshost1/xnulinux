@@ -1,0 +1,357 @@
+From: xnulinux
+Subject: [PATCH] linux64: record XNU scheduling evidence in XPD rings
+
+The host-side XPD records show when xnu.ko enters and leaves a host call, but not which XNU path put the CPU there:
+a spin relax, an interrupt re-enable, a host IRQ that interrupted user code, user execution itself, a ticket-lock
+transition, or a hosted idle wait. Add the XNU side of those records: LINUX64_XPD_RINGS dense zero-filled rings (the
+512-record geometry xnu.ko already uses), exported as _linux64_xpd, 64-byte aligned and writable, plus the zero-filled
+writable _linux64_xpd_map[LINUX64_CPU_SLOTS]. The host initialises a ring when xpd_log is set and then publishes it by
+writing its ring index + 1 into the CPU slot's map byte; XNU never initialises the rings or the map. A zero map byte is
+off (as is an out-of-range index), and xpd_emit then touches nothing.
+
+Emit RELAX before the LINUX64_CALL_PREEMPTED sites that can make another CPU wait and before both LINUX64_CALL_IDLE
+sites (the paravirtual ticket-lock wait and machine idle), bracket every UTCB run with EL0_ENTER/EL0_EXIT so user-mode
+silence is distinguishable from a stuck kernel, and record LOCK_WAIT before a contended ticket wait, LOCK_ACQ after a
+waited, fast or successful try acquisition, and LOCK_REL before both unlock operations. Lock identity is a salted
+multiplicative token, never the lock's address, and a lock emit is skipped while the per-boot salt is zero so early
+boot cannot emit an unsalted token. XPD_COUNTER follows nonspeculative_timebase: CNTVCTSS_EL0 where ARMv8.6 has it,
+otherwise an ISB before CNTVCT_EL0. The emits carry tokens, levels and constants only; they allocate nothing and take
+no lock, so they are bounded with interrupts off and an emit in an unlock path cannot re-enter the ticket-lock layer.
+The lock-token salt is per boot and private to the kernel. LINUX64_ABI_VERSION becomes 11 with the new _linux64_xpd and
+_linux64_xpd_map symbols.
+---
+
+diff --git a/osfmk/arm/linux64_xpd.h b/osfmk/arm/linux64_xpd.h
+new file mode 100644
+index 0000000..52eb7f8
+--- /dev/null
++++ b/osfmk/arm/linux64_xpd.h
+@@ -0,0 +1,58 @@
++/*
++ * Copyright (c) 2026 xnulinux contributors. All rights reserved.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++ * This file contains Original Code and/or Modifications of Original Code as defined in and that are subject to the Apple
++ * Public Source License Version 2.0 (the 'License'). You may not use this file except in compliance with the License.
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ */
++#ifndef _ARM_LINUX64_XPD_H_
++#define _ARM_LINUX64_XPD_H_
++
++#include <linux64/linux64.h>
++
++static inline unsigned long long
++linux64_xpd_counter(void)
++{
++#if __ARM_ARCH_8_6__
++	return __builtin_arm_rsr64("CNTVCTSS_EL0");
++#else
++	__builtin_arm_isb(0xf);
++	return __builtin_arm_rsr64("CNTVCT_EL0");
++#endif
++}
++#define XPD_COUNTER() linux64_xpd_counter()
++#include <linux64/xpd.h>
++
++_Static_assert(!(LINUX64_XPD_RING_NREC & (LINUX64_XPD_RING_NREC - 1)), "XPD ring capacity is a power of two");
++_Static_assert(!(LINUX64_XPD_RING_BYTES & 63), "XPD ring stride keeps every ring 64-byte aligned");
++_Static_assert(LINUX64_XPD_RING_BYTES == XPD_HDR + LINUX64_XPD_RING_NREC * XPD_REC,
++    "XPD ring stride is the shared header plus its records");
++
++extern xpd_u8 linux64_xpd[LINUX64_XPD_RINGS][LINUX64_XPD_RING_BYTES] __attribute__((aligned(64)));
++extern xpd_u8 linux64_xpd_map[LINUX64_CPU_SLOTS];
++extern xpd_u64 linux64_xpd_token_salt __attribute__((visibility("hidden")));
++
++static inline struct xpd_hdr *
++linux64_xpd_ring(void)
++{
++	xpd_u8 idx = linux64_xpd_map[linux64_cpu_slot()];
++
++	if (idx == 0 || idx - 1 >= LINUX64_XPD_RINGS) {
++		return 0;
++	}
++	return (struct xpd_hdr *)(void *)&linux64_xpd[idx - 1];
++}
++
++static inline void
++linux64_xpd_emit(xpd_u16 kind, xpd_u64 a0, xpd_u64 a1)
++{
++	struct xpd_hdr *ring = linux64_xpd_ring();
++
++	if (ring == 0) {
++		return;
++	}
++	xpd_emit(ring, kind, a0, a1, 0);
++}
++
++#endif /* _ARM_LINUX64_XPD_H_ */
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+index 44f52d0..2558709 100644
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -28,6 +28,7 @@
+ 
+ #include <arm/machine_cpu.h>
+ #include <linux64/linux64.h>
++#include <arm/linux64_xpd.h>
+ #include <arm/cpu_internal.h>
+ #include <arm/cpuid.h>
+ #include <arm/cpuid_internal.h>
+@@ -38,6 +39,7 @@
+ #include <arm/machine_routines.h>
+ #include <arm/rtclock.h>
+ #include <kern/machine.h>
++#include <kern/misc_protos.h>
+ #include <kern/thread.h>
+ #include <kern/thread_group.h>
+ #include <kern/policy_internal.h>
+@@ -1128,6 +1130,7 @@ ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t __unused debug)
+ 						 * ticket-lock timeout panics.
+ 						 */
+ 						if (get_preemption_level() == 0) {
++							linux64_xpd_emit(XPD_K_RELAX, 0, 0);
+ 							linux64_call2(LINUX64_CALL_PREEMPTED, 1, 0);
+ 						}
+ 						if (cdp->rtcPop != 0 && cdp->rtcPop != 0xFFFFFFFFFFFFFFFFULL && mach_absolute_time() >= cdp->rtcPop) {
+@@ -1423,6 +1426,10 @@ ml_early_cpu_max_number(void)
+ 	return ml_get_max_cpu_number();
+ }
+ 
++xpd_u64 linux64_xpd_token_salt __attribute__((visibility("hidden")));
++xpd_u8 linux64_xpd[LINUX64_XPD_RINGS][LINUX64_XPD_RING_BYTES] __attribute__((aligned(64)));
++xpd_u8 linux64_xpd_map[LINUX64_CPU_SLOTS];
++
+ /*
+  * LINUX64 (xnulinux): inter-processor interrupts while hosted. The sender sets the target's pending slot and asks the
+  * host to make the target look (wake it from its idle call, or interrupt its user code); the target takes it where its
+@@ -1448,6 +1455,7 @@ linux64_spin_relax(void)
+ 		return;
+ 	}
+ 	linux64_last_relax[slot] = now;
++	linux64_xpd_emit(XPD_K_RELAX, get_preemption_level(), 0);
+ 	linux64_call2(LINUX64_CALL_PREEMPTED, 1, 0);
+ 	/*
+ 	 * Spinning with XNU's interrupts enabled, a CPU takes another CPU's IPI on hardware (its FIQ): the other may be
+@@ -1654,6 +1662,7 @@ ml_get_cpu_types(void)
+ void
+ machine_conf(void)
+ {
++	linux64_xpd_token_salt = (xpd_u64)early_random() | 1;
+ 	/*
+ 	 * This is known to be inaccurate. mem_size should always be capped at 2 GB
+ 	 */
+diff --git a/osfmk/arm64/arm64_hypercall.c b/osfmk/arm64/arm64_hypercall.c
+index 1293e10..0b51948 100644
+--- a/osfmk/arm64/arm64_hypercall.c
++++ b/osfmk/arm64/arm64_hypercall.c
+@@ -294,6 +294,7 @@ hvg_hc_wait_for_kick(unsigned int ien)
+ 
+ #include <arm/cpu_data_internal.h>
+ #include <linux64/linux64.h>
++#include <arm/linux64_xpd.h>
+ 
+ /*
+  * LINUX64 (xnulinux): the paravirtual ticket locks' wait-for-kick and kick (osfmk/arm64/lock_ticket_pv.c) on the host.
+@@ -327,6 +328,7 @@ hvg_hc_wait_for_kick(__unused unsigned int ien)
+ 	unsigned int slot = linux64_cpu_slot();
+ 
+ 	if (!os_atomic_xchg(&linux64_pv_kicked[slot], 0, acquire)) {
++		linux64_xpd_emit(XPD_K_RELAX, get_preemption_level(), 0);
+ 		linux64_call2(LINUX64_CALL_IDLE, 1000000, (unsigned long)&linux64_pv_kicked[slot]);
+ 		os_atomic_store(&linux64_pv_kicked[slot], 0, relaxed);
+ 	}
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index ba7ed6a..cd51aea 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -33,6 +33,7 @@
+ 
+ #include <pexpert/arm64/board_config.h>
+ #include <linux64/linux64.h>
++#include <arm/linux64_xpd.h>
+ #include <kern/kalloc.h>
+ #include <kern/machine.h>
+ #include <kern/cpu_number.h>
+@@ -578,6 +579,7 @@ linux64_cpu_idle(cpu_data_t *cpu_data_ptr)
+ 			absolutetime_to_nanoseconds(deadline - now, &ns);
+ 		}
+ 		linux64_count(LINUX64_CTR_HOST_IDLE);
++		linux64_xpd_emit(XPD_K_RELAX, get_preemption_level(), 0);
+ 		linux64_call2(LINUX64_CALL_IDLE, ns, (unsigned long)&linux64_ipi_pending[slot]);
+ 		slept = mach_absolute_time() - now;
+ 		if (slept >= max) {
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 9e27843..ef444e8 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1,5 +1,6 @@
+ #include <kern/boot_progress.h>
+ #include <linux64/linux64.h>
++#include <arm/linux64_xpd.h>
+ /*
+  * Copyright (c) 2012-2023 Apple Inc. All rights reserved.
+  *
+@@ -4024,6 +4025,7 @@ linux64_el0_dispatch(const uint64_t x[31], uint64_t sp, uint64_t pc, uint64_t cp
+ 		 */
+ 		cpu_data_t *cdp = getCpuDatap();
+ 		(void)ml_set_interrupts_enabled(FALSE);	/* XNU's (virtual) interrupt state: off, as in sleh_irq */
++		linux64_xpd_emit(XPD_K_RELAX, get_preemption_level(), 0);
+ 		linux64_call2(LINUX64_CALL_PREEMPTED, 0, 0);
+ 		if (cdp->rtcPop != EndOfAllTime && cdp->rtcPop != 0 && mach_absolute_time() >= cdp->rtcPop) {
+ 			cdp->cpu_int_state = ss;
+@@ -4128,7 +4130,9 @@ linux64_el0_utcb_entry(arm_saved_state_t *ss, unsigned long disable_jop)
+ 	disable_preemption();
+ 	for (;;) {
+ 		req.result = 0;
++		linux64_xpd_emit(XPD_K_EL0_ENTER, get_preemption_level(), 1);
+ 		linux64_call(run_call, &req);
++		linux64_xpd_emit(XPD_K_EL0_EXIT, 0, 0);
+ 		if (req.result != 0) {
+ 			panic("linux64_el0_utcb_entry: UTCB_%s failed (%lld)",
+ 			    run_call == LINUX64_CALL_UTCB_RESUME ? "RESUME" : "RUN",
+diff --git a/osfmk/kern/lock_ticket.c b/osfmk/kern/lock_ticket.c
+index bf56301..ea9f73b 100644
+--- a/osfmk/kern/lock_ticket.c
++++ b/osfmk/kern/lock_ticket.c
+@@ -33,6 +33,10 @@
+ #include <kern/locks.h>
+ #include <kern/lock_stat.h>
+ #include <machine/machine_cpu.h>
++#include <kern/startup.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++#include <arm/linux64_xpd.h>
+ #include <vm/pmap.h>
+ #include <san/kasan.h>
+ 
+@@ -97,6 +101,65 @@ static_assert(offsetof(hw_lck_ticket_t, cticket) == 2);
+ static_assert(offsetof(hw_lck_ticket_t, nticket) == 3);
+ static_assert(HW_LCK_TICKET_LOCK_INC_WORD ==
+     (HW_LCK_TICKET_LOCK_INCREMENT << (8 * offsetof(hw_lck_ticket_t, nticket))));
++
++#define LCK_TICKET_XPD_PAD_TRACE 1u
++#define LCK_TICKET_XPD_PAD_HELD  2u
++
++static uint32_t lck_ticket_xpd_mask = 1u;
++
++__startup_func
++static void
++lck_ticket_xpd_init(void)
++{
++	PE_parse_boot_argn("xpd_locks", &lck_ticket_xpd_mask, sizeof(lck_ticket_xpd_mask));
++}
++STARTUP(LOCKS, STARTUP_RANK_FIRST, lck_ticket_xpd_init);
++
++static inline xpd_u64
++lck_ticket_xpd_token(const lck_ticket_t *tlock, xpd_u64 salt)
++{
++	return ((xpd_u64)(uintptr_t)tlock ^ salt) * 0x9E3779B97F4A7C15ULL;
++}
++
++static inline void
++lck_ticket_xpd_emit(xpd_u16 kind, const lck_ticket_t *tlock, xpd_u64 a1)
++{
++	xpd_u64 salt = linux64_xpd_token_salt;
++
++	if (salt == 0) {
++		return;
++	}
++	linux64_xpd_emit(kind, lck_ticket_xpd_token(tlock, salt), a1);
++}
++
++static inline void
++lck_ticket_xpd_emit_acq(xpd_u16 kind, lck_ticket_t *tlock, xpd_u64 a1)
++{
++	xpd_u64 salt;
++
++	if (a1 == 0 && !(tlock->lck_ticket_padding & LCK_TICKET_XPD_PAD_TRACE) &&
++	    !(lck_ticket_xpd_mask & 2u)) {
++		return;
++	}
++
++	salt = linux64_xpd_token_salt;
++	if (salt == 0 || linux64_xpd_ring() == 0) {
++		return;
++	}
++	tlock->lck_ticket_padding |= LCK_TICKET_XPD_PAD_HELD;
++	linux64_xpd_emit(kind, lck_ticket_xpd_token(tlock, salt), a1);
++}
++
++static inline void
++lck_ticket_xpd_emit_rel(xpd_u16 kind, lck_ticket_t *tlock)
++{
++	if (!(tlock->lck_ticket_padding & LCK_TICKET_XPD_PAD_HELD)) {
++		return;
++	}
++	tlock->lck_ticket_padding &= ~LCK_TICKET_XPD_PAD_HELD;
++	lck_ticket_xpd_emit(kind, tlock, 0);
++}
++
+ #if 0 /* the expression below is sadly not constant, thank you for nothing C */
+ static_assert((1u << HW_LCK_TICKET_LOCK_VALID_BIT) ==
+     ((hw_lck_ticket_t){ .lck_valid = 1 }).lck_value);
+@@ -237,10 +300,18 @@ hw_lck_ticket_init_locked(hw_lck_ticket_t *lck, lck_grp_t *grp)
+ }
+ 
+ MARK_AS_HIBERNATE_TEXT void
+-lck_ticket_init(lck_ticket_t *tlock, __unused lck_grp_t *grp)
++lck_ticket_init(lck_ticket_t *tlock, lck_grp_t *grp)
+ {
++	uint32_t padding = 0;
++
++	if ((lck_ticket_xpd_mask & 1u) && grp != LCK_GRP_NULL &&
++	    strcmp(grp->lck_grp_name, "workq") == 0) {
++		padding = LCK_TICKET_XPD_PAD_TRACE;
++	}
++
+ 	*tlock = (lck_ticket_t){
+ 		.lck_ticket_type = LCK_TYPE_TICKET,
++		.lck_ticket_padding = padding,
+ 		.tu = {
+ 			.lck_type = LCK_TYPE_TICKET,
+ #if CONFIG_PV_TICKET
+@@ -605,10 +676,12 @@ lck_ticket_contended(lck_ticket_t *tlock, uint8_t mt, thread_t cthread
+ 
+ 	struct hw_lck_ticket_reserve_arg arg = { .mt = mt };
+ 	lck_spinlock_timeout_set_orig_ctid(tlock->lck_ticket_owner);
++	lck_ticket_xpd_emit(XPD_K_LOCK_WAIT, tlock, 0);
+ 	(void)hw_lck_ticket_contended(&tlock->tu, arg, &lck_ticket_spin_policy
+ 	    LCK_GRP_ARG(grp));
+ 	lck_spinlock_timeout_set_orig_ctid(0);
+ 	tlock_mark_owned(tlock, cthread);
++	lck_ticket_xpd_emit_acq(XPD_K_LOCK_ACQ, tlock, 1);
+ }
+ 
+ static inline uint32_t
+@@ -706,6 +779,7 @@ lck_ticket_lock_internal(lck_ticket_t *tlock, thread_t cthread, __unused lck_grp
+ 
+ 	if (__probable(tmp.cticket == tmp.nticket)) {
+ 		tlock_mark_owned(tlock, cthread);
++		lck_ticket_xpd_emit_acq(XPD_K_LOCK_ACQ, tlock, 0);
+ 		return lck_grp_ticket_update_held(&tlock->tu LCK_GRP_ARG(grp));
+ 	}
+ 
+@@ -797,6 +871,7 @@ lck_ticket_lock_try_internal(lck_ticket_t *tlock, __unused lck_grp_t *grp, bool
+ 	});
+ 
+ 	tlock_mark_owned(tlock, cthread);
++	lck_ticket_xpd_emit_acq(XPD_K_LOCK_ACQ, tlock, 0);
+ 	lck_grp_ticket_update_held(&tlock->tu LCK_GRP_ARG(grp));
+ 	return true;
+ }
+@@ -977,6 +1052,7 @@ lck_ticket_unlock_nopreempt(lck_ticket_t *tlock)
+ 	LCK_TICKET_VERIFY(tlock);
+ 	LCK_TICKET_UNLOCK_VERIFY(tlock);
+ 	os_atomic_store(&tlock->lck_ticket_owner, 0, relaxed);
++	lck_ticket_xpd_emit_rel(XPD_K_LOCK_REL, tlock);
+ 	hw_lck_ticket_unlock_internal_nopreempt(&tlock->tu, memory_order_release);
+ }
+ 
+@@ -986,6 +1062,7 @@ lck_ticket_unlock(lck_ticket_t *tlock)
+ 	LCK_TICKET_VERIFY(tlock);
+ 	LCK_TICKET_UNLOCK_VERIFY(tlock);
+ 	os_atomic_store(&tlock->lck_ticket_owner, 0, relaxed);
++	lck_ticket_xpd_emit_rel(XPD_K_LOCK_REL, tlock);
+ 	hw_lck_ticket_unlock_internal(&tlock->tu);
+ }
+ 

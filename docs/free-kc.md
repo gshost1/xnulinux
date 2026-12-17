@@ -70,8 +70,11 @@ Apple's kexts from their own copy of macOS into a collection of their own, and c
    `scripts/kclink` and installs it as `/lib/firmware/xnu/kc-apple.bin`. A second argument gives the
    kernelcache instead: an IPSW or its URL, the IM4P, the kernelcache file of an installed macOS (an IMG4), or that
    unpacked (`scripts/apple-kc/im4p.py`; a file that is cut short or damaged is refused). The collection is
-   the one `vm-xnu-rebuild.sh` links from the same kernelcache, byte for byte. Another kernelcache is refused: the
-   kernel's segment slots were laid out for that one.
+   the one `vm-xnu-rebuild.sh` links from the same kernelcache when run with
+   `AMFI_PLATFORM=<the kit's amfi_platform> AMFI_VERSION_RESTRICTION=off`, byte for byte: `link.sh` always patches AMFI
+   for the kit's older system disks. With neither set, `vm-xnu-rebuild.sh` leaves AMFI's two words as Apple's, and the
+   two collections differ in those two words. Another kernelcache is refused: the kernel's segment slots were laid out
+   for that one.
 3. `IMAGE=xnu/kc-apple.bin scripts/xnulinux-boot.sh` boots macOS on it; `IMAGE=xnu/kc-free.bin` boots PureDarwin.
 
 The NFS client in that collection is not Apple's prelinked one but `com.apple.kext.triggers` and

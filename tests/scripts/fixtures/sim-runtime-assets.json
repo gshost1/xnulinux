@@ -1,0 +1,41 @@
+{
+ "AssetAudience": "02d8e57e-dd1c-4090-aa50-b4ed2aef0062",
+ "AssetSetId": "09fd44ce-0cff-440e-a96c-f1e69662a37f",
+ "Assets": [
+  {
+   "Architectures": [
+    "arm64"
+   ],
+   "ArchiveDecryptionKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+   "ArchiveID": "hWG9nyed60DOS6h74xRdv6kR8K702rbtcfCrHCQ8Kfs=",
+   "AssetFormat": "AppleArchive",
+   "AssetType": "com.apple.MobileAsset.iOSSimulatorRuntime",
+   "Build": "24A434",
+   "Ramp": false,
+   "SimulatorVersion": "27.0",
+   "TrainName": "Rave",
+   "_CompressionAlgorithm": "AppleArchive",
+   "_DownloadSize": 8053063680,
+   "_Measurement": "NpSSQ5qSHpqq1jFiy5KO+5s6l0M=",
+   "_Measurement-SHA256": "TcFgQ0v7lZzqqGpBQH9qd73axTu+5+QfWoY1yNH3U0Y=",
+   "_MeasurementAlgorithm": "SHA-1",
+   "_UnarchivedSize": 8067039232,
+   "__AssetDefaultGarbageCollectionBehavior": "NeverCollected",
+   "__BaseURL": "https://updates.cdn-apple.com/MobileAssets2026/mobileassets/141-80221/DA856839-9D5F-4A86-BF7A-650A1A74475B/",
+   "__CanUseLocalCacheServer": true,
+   "__RelativePath": "com_apple_MobileAsset_iOSSimulatorRuntime/9130538E-35D6-469D-8D40-B2AC794D7038.aar"
+  }
+ ],
+ "LegacyXmlUrl": "",
+ "Nonce": "",
+ "PallasNonce": "D17A6A3F-03E3-46E8-82C5-7F28E6AE3B9D",
+ "PostingDate": "2026-09-09",
+ "SessionId": "",
+ "Transformations": {
+  "RSEPDigest": "data",
+  "SEPDigest": "data",
+  "_Measurement": "data",
+  "_Measurement-SHA256": "data"
+ },
+ "_note": "recorded 2026-12-11 from gdmf.apple.com/v2/assets; ArchiveDecryptionKey replaced by 32 zero bytes"
+}

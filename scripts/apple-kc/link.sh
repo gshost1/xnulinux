@@ -5,7 +5,9 @@
 # to boot macOS with:
 #   scripts/apple-kc/link.sh KIT [KERNELCACHE [OUTPUT]]     (OUTPUT: /lib/firmware/xnu/kc-apple.bin where that exists)
 # then IMAGE=xnu/kc-apple.bin scripts/xnulinux-boot.sh. Nothing of Apple's is in the kit; the collection this makes is
-# the one scripts/vm-xnu-rebuild.sh makes from the same kernelcache, byte for byte (both link with scripts/kclink).
+# the one scripts/vm-xnu-rebuild.sh makes from the same kernelcache when run with
+# AMFI_PLATFORM=<the kit's amfi_platform> AMFI_VERSION_RESTRICTION=off, byte for byte (both link with scripts/kclink).
+# With neither set, vm-xnu-rebuild.sh leaves AMFI's two words as Apple's, and the two collections differ there.
 #
 # KERNELCACHE is macOS 27.2's kernelcache.release.vma2 (Apple's virtual Mac): the 27.2 IPSW itself or its URL (by
 # default Apple's, KIT/kit.json: only the kernelcache is downloaded), the IM4P from it, or that unpacked
@@ -45,8 +47,9 @@ LINKED=$STAGE/$(basename "$OUT")
 ( cd "$KIT" && python3 "$POC/scripts/kclink/kclink.py" "$KC" kernel.macho "$LINKED" --keep $(kit keep) \
 	--native $(kit native) --rebind $(kit rebind) > "$W/kclink.log" 2>&1 ) ||
 	{ tail -5 "$W/kclink.log" >&2; echo "kclink failed: $W/kclink.log" >&2; exit 1; }
-# AMFI of 27.2 expects platform version 27; the system disks the kit was made for carry 26 (scripts/kc-amfi-platform.py)
-python3 "$POC/scripts/kc-amfi-platform.py" "$LINKED" "${AMFI_PLATFORM:-$(kit amfi_platform)}"
+# AMFI of 27.2 expects platform version 27 and version-restriction entitlements; the system disks the kit was made for
+# carry 26 and none (scripts/kc-amfi-platform.py)
+python3 "$POC/scripts/kc-amfi-platform.py" "$LINKED" --platform "${AMFI_PLATFORM:-$(kit amfi_platform)}" --allow-version-restriction
 # Let callers pass the digest of the final linked corecrypto to the EL0 loader.
 PYTHONPATH="$POC/scripts/kclink" python3 - "$LINKED" > "$LINKED.corecrypto.sha256" <<'PY'
 from mmap import ACCESS_READ, mmap

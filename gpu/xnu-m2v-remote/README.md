@@ -62,7 +62,7 @@ calls carry what is on the screen (window contents, the frames read back) in the
 message holds what it says before it acts on it, but it is not hardened against a hostile client. Give it an address
 of a private network between the two machines, never a public one.
 
-## Measured (c4a-standard-4 hosting, g2-standard-8 with an NVIDIA L4 in the same zone, 0.4 ms apart)
+## Measured (4-vCPU host, 8-vCPU renderer with an NVIDIA L4 in the same zone, 0.4 ms apart)
 
 - A Metal triangle at 1280x800 in the hosted system: 6.1 ms a frame on lavapipe, 0.10 ms here.
 - A window moving on the desktop, a Screen Sharing viewer attached: 6.7 frames a second on lavapipe, 20.4 here.

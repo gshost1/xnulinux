@@ -8,6 +8,7 @@ import contextlib
 import importlib.util
 import io
 import os
+from pathlib import Path
 import struct
 import sys
 import tempfile
@@ -39,7 +40,7 @@ class Records(unittest.TestCase):
                 xnu_input.main(['--file', f.name, *argv])
             except SystemExit as e:
                 status = e.code
-        b = open(f.name, 'rb').read()
+        b = Path(f.name).read_bytes()
         self.assertEqual(len(b) % 8, 0)
         return [struct.unpack_from('<HHi', b, i) for i in range(0, len(b), 8)], status
 

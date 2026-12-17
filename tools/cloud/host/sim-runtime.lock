@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Pins for the iOS simulator runtime, read by fetch-sim-runtime-key.sh. Sourced as shell. Nothing of Apple's is stored
+# in this repository: the runtime, its key and Apple's root certificate are fetched onto the host and stay there.
+#
+# The runtime's build, the asset type Apple's asset server files it under, and the audience that asks for it (from The
+# Apple Wiki's page for this asset type).
+SIM_RUNTIME_BUILD=24A434
+SIM_RUNTIME_ASSET_TYPE=com.apple.MobileAsset.iOSSimulatorRuntime
+SIM_RUNTIME_AUDIENCE=02d8e57e-dd1c-4090-aa50-b4ed2aef0062
+# The encrypted runtime (.aar): its address, size in bytes and SHA-256. The asset server's answer must name the same.
+SIM_RUNTIME_URL=https://updates.cdn-apple.com/MobileAssets2026/mobileassets/141-80221/DA856839-9D5F-4A86-BF7A-650A1A74475B/com_apple_MobileAsset_iOSSimulatorRuntime/9130538E-35D6-469D-8D40-B2AC794D7038.aar
+SIM_RUNTIME_SIZE=8053063680
+SIM_RUNTIME_SHA256=4dc160434bfb959ceaa86a41407f6a77bddac53bbee7e41f5a8635c8d1f75346
+# Apple's public asset server, which answers with the runtime's decryption key.
+APPLE_ASSET_SERVER=https://gdmf.apple.com/v2/assets
+# "Apple Inc. Root Certificate" (DER) and its SHA-256: the asset server's TLS chain ends in it, and no system trust
+# store has it. curl is given it together with an empty CA directory, so it is the only trust for the asset server.
+APPLE_ROOT_URL=https://www.apple.com/appleca/AppleIncRootCertificate.cer
+APPLE_ROOT_SHA256=b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024

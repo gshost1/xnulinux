@@ -1,0 +1,70 @@
+From: xnulinux
+Subject: [PATCH] linux64: the disk flush sleeps off the CPU while the host fsyncs
+
+A guest panicked in wait_while_equals32 (0.524 s) while one XNU CPU sat in LINUX64_CALL_DISK_SYNC for over 3 s: the
+host's fsync ran inside the call, so that CPU took no interrupt and answered no cross-call until it returned.
+linux64_disk_sync (XnuDisk::doSynchronize: DKIOCSYNCHRONIZE, F_FULLFSYNC, the file systems' barriers, the eject and
+shutdown flushes) now has the host start the fsync on a thread of its own (LINUX64_CALL_DISK_SYNC_START, a ticket at
+once; 0: no disk, -ENXIO) and asks after it (LINUX64_CALL_DISK_SYNC_POLL) until the answer is not 1, sleeping between
+the questions (assert_wait_timeout and thread_block: 1 ms, then 2, 4, 8 and 10 ms at most), so the CPU runs other
+threads, takes its interrupts and cross-calls, or idles in the host. Every caller is a thread that may block; one that
+could not (preemption off) panics in thread_invoke instead of holding the CPU again, as delay_for_interval's spin would.
+No timeout here: the host's fsync decides, and an error from it ends the wait. LINUX64_ABI_VERSION 10, with the host.
+---
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -24,6 +24,7 @@
+ #include <sys/systm.h>
+ #include <net/ethernet.h>
+ #include <kern/locks.h>
++#include <kern/sched_prim.h>
+ #include <kern/thread_call.h>
+ #include <os/atomic_private.h>
+ #include <linux64/linux64.h>
+@@ -130,17 +131,40 @@ linux64_disk_rw_phys(int write, uint64_t phys, unsigned long length, unsigned lo
+ 	return linux64_rw(LINUX64_CALL_DISK_RW_PHYS, write, (void *)(uintptr_t)phys, length, offset);
+ }
+ 
+-/* What was written to the system disk to stable storage (the host fsyncs its file): 0, or a negative errno. */
++/*
++ * What was written to the system disk to stable storage (the host fsyncs its file): 0, or a negative errno. The fsync
++ * runs on a host thread of its own (LINUX64_CALL_DISK_SYNC_START) and can take seconds; meanwhile this thread asks
++ * after it (_SYNC_POLL) and sleeps between the questions, 1 ms at first and at most 10, so its CPU takes interrupts and
++ * cross-calls and runs other threads. A CPU held in the host for the whole fsync (LINUX64_CALL_DISK_SYNC) answered
++ * none, and another CPU's wait for it panicked. The caller must be allowed to block: no spinlock held, preemption on
++ * (thread_block panics otherwise, where a spin would hold the CPU again). No timeout here: the host's fsync decides,
++ * and its error ends the wait.
++ */
+ long linux64_disk_sync(void);
+ long
+ linux64_disk_sync(void)
+ {
+-	int64_t result = -L64_ENXIO;
++	uint64_t ticket = 0;
++	int64_t result;
++	uint32_t ms = 1;
+ 
+-	if (linux64_hook != 0) {
+-		linux64_call(LINUX64_CALL_DISK_SYNC, &result);
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call(LINUX64_CALL_DISK_SYNC_START, &ticket);
++	if (ticket == 0) {
++		return -L64_ENXIO;
++	}
++	for (;;) {
++		result = -L64_ENXIO;
++		linux64_call2(LINUX64_CALL_DISK_SYNC_POLL, (unsigned long)ticket, (unsigned long)&result);
++		if (result != 1) {
++			return (long)result;
++		}
++		assert_wait_timeout((event_t)&ticket, THREAD_UNINT, ms, 1000 * NSEC_PER_USEC);
++		thread_block(THREAD_CONTINUE_NULL);
++		ms = MIN(ms * 2, 10);
+ 	}
+-	return (long)result;
+ }
+ 
+ /*

@@ -1,0 +1,145 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# xnu-mode {headless|desktop|status}: what the hosted macOS starts at its next boot. headless and desktop change it (as
+# root; reboot after), status prints it (any user).
+#   headless  SERVICES off (no WindowServer, no login window, no background churn) and no automatic login: SSH only.
+#   desktop   SERVICES on again; the automatic login recorded in STATE is restored.
+#   status    one line: mode=headless|desktop|mixed, from launchd's disabled list (headless: every service of SERVICES
+#             off; desktop: none off but TUNED; mixed: anything else), WindowServer, the automatic login, the process
+#             count, STATE's MODE and how many of SERVICES are off.
+# STATE holds key=value lines: MODE, and AUTO_LOGIN_USER and AUTO_LOGIN_UID as they were before the first change. It is
+# read line by line, never run. XNU_MODE_STATE and XNU_MODE_LOGINWINDOW move the two paths (for the offline test).
+set -euo pipefail
+
+SERVICES=(
+  system/com.apple.WindowServer
+  system/com.apple.loginwindow
+  system/com.apple.logind
+  system/com.apple.coreservices.uiagent
+  system/com.apple.SoftwareUpdateNotificationManager
+  system/com.apple.softwareupdated
+  system/com.apple.mobile.softwareupdated
+  system/com.apple.MobileSoftwareUpdate.CleanupPreparePathService
+  system/com.apple.MobileSoftwareUpdate.CryptegraftService
+  system/com.apple.mobileassetd
+  system/com.apple.MobileAsset.ManifestStorageService
+  system/com.apple.dasd
+  system/com.apple.DASDelegateService
+  system/com.apple.duetexpertd
+  system/com.apple.apsd
+  system/com.apple.metadata.mds
+  system/com.apple.metadata.mds.index
+  system/com.apple.metadata.mds.scan
+  system/com.apple.metadata.mds.spindump
+  system/com.apple.XProtect.daemon.scan
+  system/com.apple.XProtect.daemon.scan.startup
+  system/com.apple.XprotectFramework.PluginService
+  system/com.apple.security.xprotectd
+  system/com.apple.MRT
+  system/com.apple.coreduetd
+  system/com.apple.biomed
+  system/com.apple.triald.system
+  system/com.apple.siri.acousticsignature
+  system/com.apple.PowerUIAgent
+)
+# the services of SERVICES that a disk factory's --tuning on also turns off: a desktop disk may have them off
+TUNED=(system/com.apple.softwareupdated system/com.apple.mobile.softwareupdated)
+
+STATE=${XNU_MODE_STATE:-/var/db/xnu-mode.state}
+LW=${XNU_MODE_LOGINWINDOW:-/Library/Preferences/com.apple.loginwindow}
+
+state_get() {	# state_get KEY: its value in STATE ("" when absent or unreadable)
+  [ -f "$STATE" ] && [ -r "$STATE" ] || return 0
+  local k v
+  while IFS='=' read -r k v || [ -n "$k" ]; do
+    if [ "$k" = "$1" ]; then printf '%s' "$v"; return 0; fi
+  done < "$STATE"
+}
+
+state_write() {	# state_write < TEXT: STATE replaced by TEXT, mode 0644 whatever the umask (status reads it as any user)
+  local tmp="$STATE.tmp.$$"
+  cat > "$tmp"
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$STATE"
+}
+
+state_set() {	# state_set KEY VALUE: replace the KEY line (added when absent); the other lines stay as they are
+  local line found=0
+  {
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [ "${line%%=*}" = "$1" ] && [ "$line" != "$1" ]; then found=1; printf '%s=%s\n' "$1" "$2"
+      else printf '%s\n' "$line"; fi
+    done < "$STATE"
+    [ $found = 1 ] || printf '%s=%s\n' "$1" "$2"
+  } | state_write
+}
+
+need_root() {
+  [ "$(id -u)" = 0 ] || { echo "xnu-mode: $1 changes launchd's disabled list and the login window: run it as root (sudo)" >&2; exit 1; }
+}
+
+services() {	# services enable|disable: every service of SERVICES; names the ones launchctl refused, then fails
+  local svc bad=""
+  for svc in "${SERVICES[@]}"; do launchctl "$1" "$svc" || bad="$bad $svc"; done
+  [ -z "$bad" ] || { echo "xnu-mode: launchctl $1 failed for:$bad" >&2; exit 1; }
+}
+
+lw_delete() {	# lw_delete KEY: remove KEY from the login window's preferences when it is there
+  if defaults read "$LW" "$1" >/dev/null 2>&1; then defaults delete "$LW" "$1"; fi
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+  headless)
+    need_root headless
+    mkdir -p "$(dirname "$STATE")"
+    if [ ! -f "$STATE" ]; then	# the first change records the automatic login as it was
+      au=$(defaults read "$LW" autoLoginUser 2>/dev/null || true)
+      auid=$(defaults read "$LW" autoLoginUserUID 2>/dev/null || true)
+      printf "MODE=desktop\nAUTO_LOGIN_USER=%s\nAUTO_LOGIN_UID=%s\n" "$au" "$auid" | state_write
+    fi
+    services disable
+    lw_delete autoLoginUser
+    lw_delete autoLoginUserUID
+    state_set MODE headless
+    echo "xnu-mode: set to headless (${#SERVICES[@]} services disabled; reboot required)"
+    ;;
+  desktop)
+    need_root desktop
+    services enable
+    if [ -f "$STATE" ]; then
+      u=$(state_get AUTO_LOGIN_USER); uid=$(state_get AUTO_LOGIN_UID)
+      if [ -n "$u" ]; then defaults write "$LW" autoLoginUser -string "$u"; fi
+      if [ -n "$uid" ]; then defaults write "$LW" autoLoginUserUID -int "$uid"; fi
+      state_set MODE desktop
+    fi
+    echo "xnu-mode: set to desktop (services re-enabled; reboot required)"
+    ;;
+  status)
+    # one read of the disabled list; a label is off when it is listed "=> disabled" or "=> true"
+    listing=$(launchctl print-disabled system) || { echo "xnu-mode: launchctl print-disabled system failed" >&2; exit 1; }
+    off=$(printf '%s\n' "$listing" | sed -n -E 's/^[[:space:]]*"([^"]*)" => (disabled|true)$/\1/p')
+    off=$'\n'"$off"$'\n'
+    ndis=0; extra=0; ws_dis=0
+    for svc in "${SERVICES[@]}"; do
+      case $off in *$'\n'"${svc#system/}"$'\n'*) ;; *) continue;; esac
+      ndis=$((ndis + 1))
+      [ "$svc" != system/com.apple.WindowServer ] || ws_dis=1
+      case " ${TUNED[*]} " in *" $svc "*) ;; *) extra=$((extra + 1));; esac
+    done
+    if [ $ndis = ${#SERVICES[@]} ]; then mode=headless
+    elif [ $extra = 0 ]; then mode=desktop
+    else mode=mixed
+    fi
+    au=$(defaults read "$LW" autoLoginUser 2>/dev/null || echo "<none>")
+    ws_pid=$(pgrep -x WindowServer 2>/dev/null || echo "<not running>")
+    nprocs=$(ps -e | wc -l | tr -d " ")
+    st=$(state_get MODE)
+    echo "mode=$mode WindowServer_disabled=$ws_dis WindowServer_pid=$ws_pid autoLoginUser=$au procs=$nprocs" \
+         "state=${st:-none} disabled=$ndis/${#SERVICES[@]}"
+    ;;
+  *)
+    echo "usage: xnu-mode {headless|desktop|status}" >&2
+    exit 2
+    ;;
+esac

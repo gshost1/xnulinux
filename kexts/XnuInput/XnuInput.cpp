@@ -16,6 +16,7 @@
 #include <kern/thread.h>
 
 extern "C" long linux64_input_read(void *buffer, unsigned long size);
+extern "C" boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 
 namespace {
 
@@ -240,6 +241,13 @@ XnuScroll *XnuInput::makeScroll()
 
 bool XnuInput::start(IOService *provider)
 {
+  // A headless system (boot-arg xnu-headless=1: CI, nothing types or points) has no keyboard, tablet or scroll devices
+  // and no thread reading the host's input queue.
+  int headless = 0;
+  if (PE_parse_boot_argn("xnu-headless", &headless, sizeof(headless)) && headless) {
+    IOLog("XnuInput: not started (xnu-headless=1)\n");
+    return false;
+  }
   if (!IOService::start(provider))
     return false;
   for (unsigned usage = 0; usage < 256; usage++)

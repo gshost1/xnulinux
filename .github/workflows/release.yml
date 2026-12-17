@@ -24,10 +24,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: The host's packages (host-packages.txt; llvm 21 from apt.llvm.org where the archive has none)
+        run: sudo bash tools/cloud/host/host-llvm-repo.sh && sudo bash tools/cloud/host/host-packages.sh
       - name: Build and package the kernel kit
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq lzfse
           dvm="$HOME/w/dvm"
           mkdir -p "$(dirname "$dvm")"
           git clone -q https://github.com/Droid-VM/macOS-DroidVM "$dvm"

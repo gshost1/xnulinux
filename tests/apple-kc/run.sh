@@ -57,7 +57,8 @@ assert json.load(open(k + \"/kit.json\"))[\"native\"] == [\"kexts/K/K.json\", \"
 mkdir -p "$T/poc/scripts/apple-kc" "$T/poc/scripts/kclink" "$T/lk/kit" "$T/bin"; cp "$POC/scripts/apple-kc/link.sh" "$T/poc/scripts/apple-kc/"
 printf 'import sys\nopen(sys.argv[3], "w").write("NEW\\n"); print("wrote", sys.argv[3])\n' > "$T/poc/scripts/kclink/kclink.py"
 printf 'import os\ndef corecrypto_loaded_sha256(buf):\n    assert buf[:] == b"FINAL\\n"\n    if os.environ.get("FAIL_DIGEST"):\n        raise ValueError("bad digest input")\n    return "a" * 64\n' > "$T/poc/scripts/kclink/macho.py"
-printf 'import sys\nopen(sys.argv[1], "w").write("FINAL\\n")\n' > "$T/poc/scripts/kc-amfi-platform.py"
+# link.sh asks for the kit's platform version and the version restriction off (its kits are for older disks)
+printf 'import sys\nassert sys.argv[2:] == ["--platform", "26", "--allow-version-restriction"], sys.argv\nopen(sys.argv[1], "w").write("FINAL\\n")\n' > "$T/poc/scripts/kc-amfi-platform.py"
 : > "$T/lk/kit/kernel.macho"; printf '\xcf\xfa\xed\xfe a stand-in kernelcache\n' > "$T/lk/kc.macho"
 printf '{"kernelcache_sha256":"%s","kernelcache":"a stand-in","ipsw":"https://example.invalid/x.ipsw","amfi_platform":26,"keep":["com.apple.a"],"rebind":["0x1=_x"],"native":["kexts/K/K.json"]}\n' \
 	"$(sha256sum "$T/lk/kc.macho" | cut -d' ' -f1)" > "$T/lk/kit/kit.json"

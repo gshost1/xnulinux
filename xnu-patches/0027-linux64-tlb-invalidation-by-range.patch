@@ -1,0 +1,83 @@
+From: xnulinux
+Subject: [PATCH] linux64: TLB invalidation by range where the CPU has it
+
+TLB invalidation by range on a CPU that has it (FEAT_TLBIRANGE), which this build's board (BCM2837) does not declare:
+__ARM_RANGE_TLBI__ is a property of Apple's SoCs, so the hosted kernel flushed a region one page at a time, or dropped
+the whole ASID above ARM64_FULL_TLB_FLUSH_THRESHOLD pages. Every invalidation is broadcast to all of the machine's
+CPUs (the VM's, under a hypervisor) and waited for: one range instruction now covers any region above two pages, up to
+2^21 pages. Checked once at run time (ID_AA64ISAR0_EL1.TLB >= 2), hosted at EL1 only (the EL0 host
+has no TLB maintenance instructions); boot-arg linux64_rtlbi=0 turns it off.
+---
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -11581,6 +11581,42 @@ static_assert(ARM64_FULL_TLB_FLUSH_THRESHOLD < (1ULL << (sizeof(ppnum_t) * 8)),
+     "ARM64_FULL_TLB_FLUSH_THRESHOLD is too large so that the integer conversion"
+     "of npages to 32 bits below may truncate.");
+ 
++/*
++ * LINUX64 (xnulinux): TLB invalidation by range where the CPU has it (FEAT_TLBIRANGE: ID_AA64ISAR0_EL1.TLB >= 2) and
++ * this kernel's build does not (__ARM_RANGE_TLBI__ is a property of Apple's SoCs, not of BCM2837); boot-arg
++ * linux64_rtlbi=0 turns it off. Every TLB invalidation is broadcast to all of the machine's CPUs (the VM's, under a
++ * hypervisor) and waited for at the next DSB, so a single range instruction replaces the per-page
++ * loop of any region above two pages, and keeps the ASID's other entries that the full flush above
++ * ARM64_FULL_TLB_FLUSH_THRESHOLD pages drops. Same matching as the loops it replaces: the region's ASID, every ASID for a
++ * nested (shared region) pmap. Hosted at EL1 only: the EL0 host has no TLB maintenance instructions.
++ */
++#define LINUX64_RTLBI_MAX_PAGES (1ULL << 21)    /* (NUM + 1) * 2^(5 * SCALE + 1) pages with SCALE 3, NUM 31 */
++static TUNABLE(uint32_t, linux64_rtlbi_arg, "linux64_rtlbi", 1);
++static int linux64_rtlbi_hw = -1;
++
++static inline bool
++linux64_rtlbi_ok(void)
++{
++	if (__improbable(linux64_rtlbi_hw < 0)) {
++		linux64_rtlbi_hw = (linux64_hook && !linux64_el0 &&
++		    ((__builtin_arm_rsr64("ID_AA64ISAR0_EL1") >> 56) & 0xf) >= 2) ? 1 : 0;
++	}
++	return linux64_rtlbi_hw == 1 && linux64_rtlbi_arg != 0;
++}
++
++/* The operand for npages (2 < npages <= LINUX64_RTLBI_MAX_PAGES) pages from va: [BaseADDR, + (NUM + 1) * 2^(5 * SCALE + 1)) */
++static inline uint64_t
++linux64_rtlbi_param(uint64_t npages, uint32_t asid, vm_offset_t va, unsigned long pg_shift)
++{
++	const unsigned order = 63 - (unsigned)__builtin_clzll(npages - 1);     /* floor(log2(npages - 1)), >= 1 */
++	const unsigned scale = (order - 1) / 5;                                /* the smallest with NUM <= 31 */
++	const uint64_t unit = 1ULL << (5 * scale + 1);
++	const uint64_t num = (npages + unit - 1) / unit - 1;
++
++	return ((uint64_t)asid << TLBI_ASID_SHIFT) | RTLBI_TG(pg_shift) | ((uint64_t)scale << RTLBI_SCALE_SHIFT) |
++	       (num << RTLBI_NUM_SHIFT) | ((va >> pg_shift) & RTLBI_ADDR_MASK);
++}
++
+ static void
+ flush_mmu_tlb_region_asid_async(
+ 	vm_offset_t va,
+@@ -11596,6 +11632,26 @@ flush_mmu_tlb_region_asid_async(
+ 
+ 	asid = pmap->hw_asid;
+ 
++	if (linux64_rtlbi_ok() && npages > 2) {
++		/* LINUX64 (xnulinux): one range invalidation for the whole region (above) */
++		const uint64_t first = va >> pmap_page_shift, last = (va + length + pmap_page_size - 1) >> pmap_page_shift;
++		if (last - first <= LINUX64_RTLBI_MAX_PAGES) {
++			const uint64_t op = linux64_rtlbi_param(last - first, asid, va, pmap_page_shift);
++			if (pmap->type == PMAP_TYPE_NESTED) {
++				if (last_level_only) {
++					asm volatile ("tlbi rvaale1is, %0" : : "r"(op) : "memory");
++				} else {
++					asm volatile ("tlbi rvaae1is, %0" : : "r"(op) : "memory");
++				}
++			} else if (last_level_only) {
++				asm volatile ("tlbi rvale1is, %0" : : "r"(op) : "memory");
++			} else {
++				asm volatile ("tlbi rvae1is, %0" : : "r"(op) : "memory");
++			}
++			return;
++		}
++	}
++
+ 	if (npages > ARM64_FULL_TLB_FLUSH_THRESHOLD) {
+ 		boolean_t       flush_all = FALSE;
+ 

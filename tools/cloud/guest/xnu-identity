@@ -1,0 +1,62 @@
+#!/bin/bash -p
+# SPDX-License-Identifier: GPL-2.0-only
+# xnu-identity NAME < 64-BYTES: gives a guest restored from a snapshot its own identity. The first 64 bytes of standard
+# input (host randomness) are written to /dev/random, which mixes them in, then ComputerName, LocalHostName and HostName
+# are set to NAME. Run by the job user through `sudo -n` (/etc/sudoers.d/xnu-identity); running it twice is fine.
+# NAME is one DNS label that starts with a letter: lowercase letters, digits and inner hyphens, 1 to 63 characters. Exit
+# 2: a bad NAME or fewer than 64 bytes (nothing changed); 77: not root, or who runs it cannot be told; 1: a step failed
+# (named). The bytes are never printed, put in an argument or a file, and what follows them on standard input is not
+# kept.
+# It runs as root for an unprivileged caller: fixed PATH, tools by absolute path, no environment variable read as root.
+# For the offline test only, a non-root run with XNU_IDENTITY_TEST_DIR naming a folder uses its scutil and its file
+# random instead.
+# -p on the #! line: bash reads no BASH_ENV or ENV, takes no SHELLOPTS and imports no functions from the environment.
+set -euo pipefail
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+LC_ALL=C
+export PATH LC_ALL
+
+die() { local rc=$1; shift; echo "xnu-identity: $*" >&2; exit "$rc"; }
+
+[ $# = 1 ] || die 2 "usage: xnu-identity <name> < 64-bytes (name: a letter, then up to 62 of a-z, 0-9 and inner '-')"
+name=$1
+re='^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'
+[[ $name =~ $re ]] || die 2 "the name must start with a letter and be 1 to 63 of a-z, 0-9 and inner '-'"
+
+SCUTIL=/usr/sbin/scutil
+RANDOM_DEV=/dev/random
+# Root is decided on bash's own EUID (geteuid, read-only; no fork, no command substitution). Bash keeps an EUID it finds
+# in the environment instead of its own, and that one can be unset: refused. The first line makes sure the redirect of
+# unset can open (with no free descriptor it would fail, unset would not run, and an imported EUID would stay).
+uid_re='^(0|[1-9][0-9]*)$'
+: 2>/dev/null || die 77 "cannot open /dev/null, so cannot tell who runs it"
+if unset EUID 2>/dev/null; then die 77 "EUID is set in the environment: run it through sudo -n"; fi
+[[ $EUID =~ $uid_re ]] || die 77 "cannot tell the user id"
+if [ "$EUID" != 0 ]; then
+  if [ -n "${XNU_IDENTITY_TEST_DIR:-}" ] && [ -d "$XNU_IDENTITY_TEST_DIR" ]; then
+    SCUTIL=$XNU_IDENTITY_TEST_DIR/scutil
+    RANDOM_DEV=$XNU_IDENTITY_TEST_DIR/random
+  else
+    die 77 "it must run as root: sudo -n /usr/local/sbin/xnu-identity <name> < 64-bytes"
+  fi
+fi
+
+# the bytes are held as hex in this shell only, and written back by the builtin printf (no process sees them)
+[ ! -t 0 ] || die 2 "needs 64 bytes of host randomness on stdin"
+hex=$(/usr/bin/od -An -v -tx1 -N64) || die 2 "needs 64 bytes of host randomness on stdin"
+fmt=""; n=0
+hex_re='^[0-9a-f][0-9a-f]$'
+set -f
+for b in $hex; do
+  [[ $b =~ $hex_re ]] || die 2 "od gave something other than byte values"
+  fmt="$fmt\\x$b"; n=$((n + 1))
+done
+[ $n = 64 ] || die 2 "needs 64 bytes of host randomness on stdin"
+# shellcheck disable=SC2059 # fmt is only \xHH escapes, made above from od's output
+printf "$fmt" > "$RANDOM_DEV" || die 1 "writing the 64 bytes to $RANDOM_DEV failed"
+hex=""; fmt=""
+
+for key in ComputerName LocalHostName HostName; do
+  "$SCUTIL" --set "$key" "$name" || die 1 "$SCUTIL --set $key failed"
+done
+echo "xnu-identity: name=$name seeded=64"

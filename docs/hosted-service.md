@@ -32,7 +32,9 @@ None of it is Apple's, and every artifact comes with its source.
 | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
 | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
 
-The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) with 4K pages. The CPU needs PAC
+The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) with 4K pages, or a kernel with 16K pages
+and 4-level page tables (48-bit VA), which takes the 16K XNU build (`xnu/kc16k.bin`, made on such a host by
+`scripts/vm-xnu-rebuild.sh`). The CPU needs PAC
 (`FEAT_PAuth`), and Linux must run at EL1, not as a bare-metal VHE kernel at EL2 (`kvm-arm.mode=nvhe` on a DGX Spark).
 `fki.ko` refuses to load otherwise.
 
@@ -145,7 +147,8 @@ Apple's installer (`tart` or another Virtualization.framework installer).
    ship a kit for a new macOS build, the user reruns step 1 (`link.sh` with the new kit) and step 2. Until then,
    macOS's Software Update must stay off: an updated disk will not match the kernel collection. If the disk's build is
    older than the kernelcache's, set `AMFI_PLATFORM` (default 26; `scripts/kc-amfi-platform.py`) when running
-   `link.sh`.
+   `link.sh`. `scripts/vm-xnu-rebuild.sh` leaves AMFI as Apple shipped it unless asked (`AMFI_PLATFORM`,
+   `AMFI_VERSION_RESTRICTION=off`), for a disk of the same build as the kernelcache.
 
 ## 5. Not ready yet
 
