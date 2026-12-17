@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 # Inside the arm64 Ubuntu VM: the DroidVM Linux toolchain (native compile, no Darling: the kernel build does not need it)
 # and the xnu-12377 kernel from source.
 # It installs nothing: tools/cloud/host/host-packages.sh does, and this checks that the tools it calls are there

@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 # scripts/xnulinux-boot.sh (start, --wait, stop) and scripts/install-service.sh on a stand-in host. The scripts are the
 # repository's, with one change made here: the system paths they name (/sys/module, /proc/irq, /run, /etc, /var/tmp,
 # /var/log, /dev/dri, /dev/xnu-chan0 and -gN-chan0, /sys/devices/system/cpu, /lib/modules) start under a temporary

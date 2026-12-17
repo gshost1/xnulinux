@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 # The hosted kernel builds: scripts/vm-xnu-build.sh on a new arm64 Ubuntu 24.04 machine, as README step 1 runs it in
 # the VM. macOS-DroidVM's toolchain, the k27 tree, xnu-patches applied in order, xnulinux's corecrypto in place of
 # XNU's, the kernel compiled with its own flags (warnings are errors) and linked; xnulinux's kexts compiled against

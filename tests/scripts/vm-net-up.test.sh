@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 # scripts/vm-net-up.sh run again and again on one host, as scripts/xnulinux-boot.sh runs it at every start of the hosted
 # system: after each run a dnsmasq has to be serving xnu0. The first stand-in dnsmasq holds 192.168.77.1's ports from
 # its start until a moment after it is told to end, and one started while they are held fails as dnsmasq does. While it

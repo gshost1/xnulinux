@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 # On the machine that runs xnu.ko (or any Linux or macOS with python3): link Apple's kexts from the user's own
 # copy of macOS's kernelcache with the kernel and kexts of a kit (scripts/apple-kc/package.sh) into a kernel collection
 # to boot macOS with:

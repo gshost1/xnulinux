@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 """What tools/hosted/xnu-input.py writes for a command line: the evdev records XnuInput reads (kexts/XnuInput), decoded.
 
     python3 tests/tools/test_xnu_input.py

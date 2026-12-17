@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 # The tests of the tools (tests/tools). python3 alone, but for kcdis's: those also need an llvm-objdump (the runner has
 # llvm-objdump-NN, which the test finds) and are skipped without one.
 name: tools

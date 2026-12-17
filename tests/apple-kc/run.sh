@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 # scripts/apple-kc/package.sh and link.sh on stand-ins for what they read (macOS-DroidVM's tree, a kit, a kernelcache),
 # with the linker replaced by one that only writes its output: what the two scripts do around the link. Run it on
 # Linux, where package.sh is run (bash 4, sha256sum): tests/apple-kc/run.sh

@@ -1,6 +1,22 @@
 From: xnulinux
 Subject: [PATCH] linux64: real-time cache mode on DRAM is normal (write-combined) memory, as on Apple silicon
 
+SPDX-License-Identifier: APSL-2.0
+Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
+
+Portions Copyright (c) 1999-2007 Apple Inc.  All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code as defined in and that are
+subject to the Apple Public Source License Version 2.0 (the 'License').  You may not use this file
+except in compliance with the License.  Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this file.
+
+The Original Code and all software distributed under the License are distributed on an 'AS IS'
+basis, WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH
+WARRANTIES, INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.  Please see the License for the specific
+language governing rights and limitations under the License.
+
 CoreAnimation creates its CAMetalLayer drawables with IOSurfaceCacheMode kIOMapRealTimeCache (0x700). XNU maps VM_WIMG_RT on
 DRAM with CACHE_ATTRINDX_RT, which is CACHE_ATTRINDX_WRITECOMB (normal memory) only with HAS_UCNORMAL_MEM (Apple silicon)
 or APPLEVIRTUALPLATFORM; this build (BCM2837) has neither, so RT used slot 7, POSTED_COMBINED_REORDERED. Hosted, XNU runs

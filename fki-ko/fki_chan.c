@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 /*
  * Byte channels between the foreign kernel and Linux user processes (fki.h): /dev/xnu-chan0, /dev/xnu-chan1.
  *

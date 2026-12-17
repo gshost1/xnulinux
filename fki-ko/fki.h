@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
+// Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 /*
  * Foreign kernel interface (FKI), version 10.
  *

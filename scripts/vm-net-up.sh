@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 # In the VM, after fki.ko is loaded: the host side of a hosted macOS's en0. fki.ko's netdev xnuN carries one hosted
 # system's en0 frames; Linux routes and NATs 192.168.<octet>.0/24 out of its own uplink, and dnsmasq (when installed)
 # answers DHCP and DNS on that link. The hosted system: en0 192.168.<octet>.2/24, router and DNS 192.168.<octet>.1.

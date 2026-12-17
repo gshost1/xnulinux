@@ -1,3 +1,4 @@
+<!-- Modified by gshost1 for the xnulinux simulator fork on 2026-12-16. -->
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 # A kernel collection without Apple's kexts, and PureDarwin's userland
 

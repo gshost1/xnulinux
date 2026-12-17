@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 /*
  * fki's byte channels in user space: ../../fki_chan.c as it is, on host.h's stand-in for what it uses of Linux. The
  * test is both ends of a channel: the process that has its device open (the file operations, called as the VFS calls

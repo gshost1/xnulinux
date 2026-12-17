@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- Modified by gshost1 for the xnulinux simulator fork on 2026-12-16. -->
 # From PoC to production
 
 What the PoC did to get each step running, and what replaces it. Ordered by what it costs if left in place.

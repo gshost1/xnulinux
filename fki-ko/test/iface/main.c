@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 /*
  * What fki exports and xnu.ko relies on, called on a real kernel the way xnu.ko calls it and held against what fki.h
  * says of each call, and against the kernel's own answer where it has one. One group of calls per load (t=); every

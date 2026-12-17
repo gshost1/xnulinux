@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 /*
  * Foreign kernel interface, version 1: native arm64 (EL1) backend.
  */

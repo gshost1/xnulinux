@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- Modified by gshost1 for the xnulinux simulator fork on 2026-12-16. -->
 # xnulinux · Headless iOS Simulator and macOS CI on ARM Linux
 
 This research fork of [AFK-surf/xnulinux](https://github.com/AFK-surf/xnulinux) explores how much setup work
@@ -285,8 +287,10 @@ Upstream version tags publish `apple-kc-kit.tar.gz`, `XnuCpuMetal.bundle.tar.gz`
 `sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS` on macOS). See
 [the hosted service guide](docs/hosted-service.md#22-the-kernel-kit) for setup and the kit layout.
 
-The `release` workflow also supports manual builds. Download the three files from its `release-assets`
-workflow artifact. To publish from a manual run, select an existing `v*` tag and enable `publish`.
+In this fork, pushing a branch or tag does not publish binaries. The Metal CI job still checks the
+build on its configured branch. Binary artifacts are uploaded only for manual runs. The manual
+`release` workflow defaults to packaging only. Publishing requires explicitly selecting an existing
+version tag beginning with `v` and enabling `publish`.
 
 ## Repository layout and licenses
 

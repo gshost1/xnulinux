@@ -1,3 +1,9 @@
+SPDX-License-Identifier: Apache-2.0
+Firecracker v1.18.0, src/vmm/src/vstate/memory.rs
+Copyright 2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
+See NOTICE in this directory for upstream attribution.
+
 --- a/src/vmm/src/vstate/memory.rs
 +++ b/src/vmm/src/vstate/memory.rs
 @@ -77,6 +77,8 @@

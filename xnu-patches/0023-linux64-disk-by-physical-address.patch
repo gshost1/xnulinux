@@ -1,6 +1,22 @@
 From: xnulinux
 Subject: [PATCH] linux64: the system disk reads and writes XNU's memory by physical address
 
+SPDX-License-Identifier: APSL-2.0
+Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
+
+Portions Copyright (c) 1999-2007 Apple Inc.  All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code as defined in and that are
+subject to the Apple Public Source License Version 2.0 (the 'License').  You may not use this file
+except in compliance with the License.  Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this file.
+
+The Original Code and all software distributed under the License are distributed on an 'AS IS'
+basis, WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH
+WARRANTIES, INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.  Please see the License for the specific
+language governing rights and limitations under the License.
+
 XnuDisk moved every block through a 1 MiB bounce buffer under one lock: the host copied the file's bytes into it with
 interrupts off (fki_file_rw), and the kext copied them again into the request's memory, one request at a time for every
 CPU. linux64_disk_rw_phys names the request's own memory by physical address (an IOMemoryDescriptor's segment): the host

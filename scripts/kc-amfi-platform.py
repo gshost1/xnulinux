@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 """Adapt AMFI in a built kernel collection (in place) to a system disk older than the collection's macOS, as asked.
 
 Each of the two changes is made only when its flag asks for it; with neither the collection is left as it is, which is

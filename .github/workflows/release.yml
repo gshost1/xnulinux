@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
+# Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 name: release
 "on":
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       publish:
@@ -62,13 +61,11 @@ jobs:
           path: ${{ runner.temp }}/apple-kc-kit.tar.gz
           if-no-files-found: error
 
-  publish:
+  package:
     needs: [metal-bundle, apple-kc-kit]
     runs-on: ubuntu-24.04
     concurrency:
       group: release-assets-${{ github.ref }}
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -95,16 +92,32 @@ jobs:
             ${{ runner.temp }}/release/apple-kc-kit.tar.gz
             ${{ runner.temp }}/release/SHA256SUMS
           if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-assets-${{ github.ref }}
+    steps:
+      - name: Require an existing version tag
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v?*) ;;
+            *) echo "Publishing requires a workflow run on an existing v* tag" >&2; exit 1 ;;
+          esac
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release
       - name: Publish the GitHub Release assets
-        if: github.event_name == 'push' || inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ runner.temp }}/release
         run: |
-          case "$GITHUB_REF" in
-            refs/tags/v*) ;;
-            *) echo "Publishing requires a workflow run on an existing v* tag" >&2; exit 1 ;;
-          esac
+          sha256sum --check SHA256SUMS
           assets=(XnuCpuMetal.bundle.tar.gz apple-kc-kit.tar.gz SHA256SUMS)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             existing=$(mktemp -d)

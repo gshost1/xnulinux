@@ -1,6 +1,22 @@
 From: xnulinux
 Subject: [PATCH] linux64: cache sizes from the host when the hypervisor reports a made-up CCSIDR geometry
 
+SPDX-License-Identifier: APSL-2.0
+Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
+
+Portions Copyright (c) 1999-2007 Apple Inc.  All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code as defined in and that are
+subject to the Apple Public Source License Version 2.0 (the 'License').  You may not use this file
+except in compliance with the License.  Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this file.
+
+The Original Code and all software distributed under the License are distributed on an 'AS IS'
+basis, WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH
+WARRANTIES, INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.  Please see the License for the specific
+language governing rights and limitations under the License.
+
 A hypervisor that traps CCSIDR_EL1 can answer with a made-up geometry: a test VM (Neoverse V2) reads 0x1a / 0x3a, one
 set of 4 or 8 ways, and ID_AA64MMFR2_EL1.CCIDX is 0, so no decoding recovers the sizes: XNU reported a 256-byte L1 data
 cache and a 512-byte L2 (hw.l1dcachesize, hw.l2cachesize, hw.cachesize). Linux has the real ones from the firmware's

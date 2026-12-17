@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Modified by gshost1 for the xnulinux simulator fork on 2026-12-16.
 #include <os/lock.h>
 #include <objc/message.h>
 // XnuCpuMetal.bundle — Pure-CPU Metal plugin for xnulinux (macOS 27).

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- Modified by gshost1 for the xnulinux simulator fork on 2026-12-16. -->
 # xnu-m2v-remote: the Metal device's renderer on another machine
 
 The hosted macOS draws on a GPU that is not in its machine: an arm64 host without one, and an x86_64 machine with one
